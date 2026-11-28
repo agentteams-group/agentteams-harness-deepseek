@@ -36,5 +36,5 @@ smoke:
 	docker run --rm --entrypoint /bin/sh -e PYTHONPATH=/opt/agentteams/scripts:/opt/agentteams/scripts/lib -v "$(CURDIR)/tests/native/mcp-policy.mjs:/opt/agentteams/tests/native/mcp-policy.mjs:ro" -v "$(CURDIR)/tests/native/mcp-session-recovery.mjs:/opt/agentteams/tests/native/mcp-session-recovery.mjs:ro" $(IMAGE):$(VERSION) -ec 'ln -s /opt/agentteams/dsh/node_modules /opt/agentteams/node_modules; exec node --test /opt/agentteams/tests/native/mcp-policy.mjs /opt/agentteams/tests/native/mcp-session-recovery.mjs'
 
 direct-control-smoke:
-	docker run --rm --entrypoint python3 -v "$(CURDIR):/dm:ro" -e PYTHONPATH=/dm/scripts $(IMAGE):$(VERSION) /dm/tests/direct_control_smoke.py steer
-	docker run --rm --entrypoint python3 -v "$(CURDIR):/dm:ro" -e PYTHONPATH=/dm/scripts $(IMAGE):$(VERSION) /dm/tests/direct_control_smoke.py stop
+	docker run --rm --entrypoint /opt/venv/agentteams/bin/python3 -v "$(CURDIR)/tests/direct_control_smoke.py:/tmp/direct_control_smoke.py:ro" -e PYTHONPATH=/opt/agentteams/scripts:/opt/agentteams/scripts/lib $(IMAGE):$(VERSION) /tmp/direct_control_smoke.py steer
+	docker run --rm --entrypoint /opt/venv/agentteams/bin/python3 -v "$(CURDIR)/tests/direct_control_smoke.py:/tmp/direct_control_smoke.py:ro" -e PYTHONPATH=/opt/agentteams/scripts:/opt/agentteams/scripts/lib $(IMAGE):$(VERSION) /tmp/direct_control_smoke.py stop
