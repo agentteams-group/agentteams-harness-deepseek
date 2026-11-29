@@ -41,3 +41,10 @@ export async function executeAttempt({ getEvents, id, firstSeq, eventId, followu
   }
   return outcome
 }
+
+// A length-limited native turn has already stopped and flushed its session.
+export async function executeTaskAttempt(options, resumeOutputLimit) {
+  const outcome = await executeAttempt(options)
+  if (outcome.reason?.kind !== 'max-tokens' || !resumeOutputLimit) return outcome
+  return executeAttempt(resumeOutputLimit())
+}

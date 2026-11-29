@@ -10,7 +10,7 @@ import { freezeMessage, MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { matrixEventMessageId } from './message-id.js'
-import { executeAttempt } from './turn.js'
+import { executeTaskAttempt } from './turn.js'
 import { openSteering } from './steering.js'
 import { checkpointInput } from './session-receipt.js'
 import { installMatrixInteractions } from './matrix-interactions.js'
@@ -260,15 +260,26 @@ async function run(ctx, config, io) {
     })
     let outcome
     try {
-      outcome = await trace.run(() => executeAttempt({
+      const segment = (input, inputId, source) => ({
         getEvents: () => agent.session.events,
-        id,
+        id: inputId,
         firstSeq: agent.session.seq,
         eventId: config.eventId,
-        followup: () => agent.followup(userMessage((frame?.meta.event_id?.startsWith('$') ? `[Message ${frame.meta.event_id}]\n` : '') + config.task, id)),
+        followup: () => agent.followup(userMessage(input, inputId, source)),
         whenIdle: () => agent.whenIdle(),
         flush: () => sessions.flush(agent.session),
-      }))
+      })
+      const input = (frame?.meta.event_id?.startsWith('$') ? `[Message ${frame.meta.event_id}]\n` : '') + config.task
+      const resumeOutputLimit = identity?.task_id && publicTask?.context.execution ? () => {
+        // Checks the same task/owner and rejects any unverified tool effect.
+        checkExecution(identity)
+        return segment(
+          'The preceding segment reached the model output limit. Continue from the verified tool results and files you already saved. Do only the next unfinished step, using short tool calls. Write the remaining work into task files and submit a concise handoff through the Task tool when complete.',
+          messageId('task-output-continuation:' + id, 1),
+          { kind: 'plugin', plugin: 'agentteams.task-output-continuation' },
+        )
+      } : undefined
+      outcome = await trace.run(() => executeTaskAttempt(segment(input, id), resumeOutputLimit))
     } finally {
       await steering.close()
     }

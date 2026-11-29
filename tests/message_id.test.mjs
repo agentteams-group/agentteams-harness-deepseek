@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { matrixEventMessageId } from '../plugins/teamharness/adapters/deepseek-harness/message-id.js'
-import { executeAttempt } from '../plugins/teamharness/adapters/deepseek-harness/turn.js'
+import { executeAttempt, executeTaskAttempt } from '../plugins/teamharness/adapters/deepseek-harness/turn.js'
 
 
 test('a retry gets a new stable DSH message id', () => {
@@ -55,4 +55,38 @@ test('a failed turn is followed by a real retry and the completed retry is reusa
     whenIdle: async () => { throw new Error('completed retry must not wait again') },
     flush: async () => { throw new Error('completed retry must not flush again') },
   })
+})
+
+test('a capped Task turn continues once from its flushed native session', async () => {
+  const ids = ['first', 'continuation']
+  const events = []
+  const followed = []
+  let flushed = 0
+  function options(id) {
+    return { getEvents: () => events, firstSeq: events.length, id, eventId: id,
+      followup: () => { followed.push(id); events.push({ seq: events.length, type: 'user/message', data: { id } }) },
+      whenIdle: async () => {
+        events.push({ seq: events.length, type: 'turn/start', data: {} },
+          { seq: events.length + 1, type: 'turn/end', data: { reason: { kind: 'max-tokens' } } })
+      },
+      flush: async () => { flushed += 1 } }
+  }
+  const resume = () => { assert.equal(flushed, 1); return options(ids[1]) }
+  const capped = await executeTaskAttempt(options(ids[0]), resume)
+  assert.equal(capped.reason.kind, 'max-tokens')
+  assert.deepEqual(followed, ids)
+  assert.equal(flushed, 2)
+  await executeTaskAttempt(options(ids[0]), () => options(ids[1]))
+  assert.deepEqual(followed, ids)
+})
+
+test('ordinary turns and an unverified execution never get an output-limit continuation', async () => {
+  const events = [
+    { seq: 0, type: 'user/message', data: { id: 'original' } },
+    { seq: 1, type: 'turn/start', data: {} },
+    { seq: 2, type: 'turn/end', data: { reason: { kind: 'max-tokens' } } },
+  ]
+  const options = { getEvents: () => events, id: 'original' }
+  assert.equal((await executeTaskAttempt(options)).reason.kind, 'max-tokens')
+  await assert.rejects(executeTaskAttempt(options, () => { throw new Error('unverified effect') }), /unverified effect/)
 })
