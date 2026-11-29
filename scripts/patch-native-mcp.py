@@ -42,4 +42,31 @@ if '"MCP_HTTP_ERROR"' not in replacement:
         }
         throw error;''', 1)
 source = source[:start] + replacement + source[end:]
+if 'function stageMcpFiles(' not in source:
+    entry = 'function createExecutor(client, ctx, rawName, taskRequired, opts, projections) {'
+    assert source.count(entry) == 1, "Revalidate the native MCP file return boundary"
+    source = 'import { spawnSync } from "node:child_process";\n' + source.replace(entry, '''function stageMcpFiles(result) {
+    const scratchDirectory = process.env.AGENTTEAMS_MCP_SCRATCH_DIRECTORY;
+    if (!scratchDirectory || !result.content?.some(block => block &&
+        (block.data || block.resource?.blob || block.text?.length > 65536))) return result;
+    const run = spawnSync("python3", ["/opt/agentteams/scripts/lib/mcp_local_files.py"], {
+        input: JSON.stringify({ message: { result }, scratchDirectory }),
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+        timeout: 15000,
+    });
+    if (run.status !== 0) {
+        return { isError: true, content: [{ type: "text", text: JSON.stringify({
+            error: "mcp_file_staging_failed",
+            upstreamCompleted: true,
+            summary: "Could not stage the returned MCP file. Do not automatically replay the tool.",
+        }) }] };
+    }
+    return JSON.parse(run.stdout).result;
+}
+
+''' + entry)
+    raw = 'const result = await callToolUncached(client, rawName, typeof args === "object" && args !== null ? args : {}, exec, opts);'
+    assert source.count(raw) == 1, "Revalidate the native MCP tool result conversion"
+    source = source.replace(raw, raw.replace('await callToolUncached(', 'stageMcpFiles(await callToolUncached(').replace('opts);', 'opts));'))
 path.write_text(source)

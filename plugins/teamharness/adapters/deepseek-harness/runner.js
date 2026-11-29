@@ -138,6 +138,11 @@ async function run(ctx, config, io) {
   await trace.start()
   try {
     const publicTask = process.env.TEAMHARNESS_DSH_ATTACH_ONLY === 'true' ? undefined : await trace.run(() => preparePublicTask(frame))
+    if (publicTask?.context.execution) {
+      process.env.AGENTTEAMS_MCP_SCRATCH_DIRECTORY = publicTask.context.context.scratchDirectory
+    } else {
+      delete process.env.AGENTTEAMS_MCP_SCRATCH_DIRECTORY
+    }
     const prepared = publicTask?.context || {}
     const snapshot = prepared.context?.task || {}
     const planning = prepared.planning || []
