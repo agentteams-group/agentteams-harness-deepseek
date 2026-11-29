@@ -176,7 +176,7 @@ class RecoveryTest(unittest.TestCase):
         self.recovery.interrupted.assert_called_once_with("stable", "team")
         self.client.send_text.assert_not_called()
 
-    def test_output_limit_releases_only_once_even_after_new_read_receipts(self):
+    def test_native_output_continuation_exhausted_never_replays_the_task(self):
         self.run.side_effect = NativeOutputLimit("native output limit")
         self.recovery.release_failed_turn.return_value = True
         for generation in (2, 3):
@@ -184,7 +184,7 @@ class RecoveryTest(unittest.TestCase):
             self.task["execution"]["checkpoint"]["completed_steps"].append(f"read-{generation}")
             with self.assertRaises(NativeOutputLimit):
                 self.recover()
-        self.assertEqual(self.recovery.release_failed_turn.call_count, 1)
+        self.recovery.release_failed_turn.assert_not_called()
         self.recovery.prepare_reply.assert_not_called()
         self.client.send_content.assert_not_called()
 

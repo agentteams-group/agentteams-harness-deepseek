@@ -740,7 +740,11 @@ def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_us
                 answer = run_dsh(text, task_workspace, timeout_seconds, **kwargs)
             sync_sessions(worker_name)
             saved, answer = recovery.prepare_reply(task_id, team, answer)
-        except (NativeOutputLimit, TimeoutError):
+        except NativeOutputLimit:
+            # The native runner already continued from the saved session once.
+            # Leave the verified checkpoint for a later explicit continuation.
+            raise
+        except TimeoutError:
             # Re-reading the same inputs creates new tool receipt IDs; it is
             # not evidence of useful progress that can reset this retry budget.
             point = (team, task_id)

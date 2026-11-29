@@ -21,8 +21,9 @@ The native output budget defaults to 16,384 tokens. Set the existing
 `AGENTTEAMS_MODEL_MAX_TOKENS` environment variable to the selected model's
 supported budget when a reasoning model needs more room; reasoning tokens count
 toward that limit. Native output truncation is reported as a failure, never a
-successful Task submission. A retry requires all recorded operations to have
-confirmed outcomes; an unknown write remains fenced.
+successful Task submission. An assigned Task may continue once in the saved native session, using verified
+results and existing files to finish its next step. This requires all recorded
+operations to have confirmed outcomes. An unknown write remains fenced.
 
 ## Build and test
 
