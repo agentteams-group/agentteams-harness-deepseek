@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { randomUUID, createHash } from 'node:crypto'
+import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -19,7 +19,9 @@ import { isManagedMcpTool } from '../../plugins/teamharness/adapters/deepseek-ha
 
 test('an expired session is reinitialized and the rejected call never executes twice', async () => {
   const root = await mkdtemp(join(tmpdir(), 'at-session-reset-'))
-  const previous = { runtime: process.env.TEAMHARNESS_RUNTIME_CONFIG, key: process.env.DEEPSEEK_API_KEY }
+  const file = Buffer.alloc(453315, 120)
+  const previous = { runtime: process.env.TEAMHARNESS_RUNTIME_CONFIG, key: process.env.DEEPSEEK_API_KEY, scratch: process.env.AGENTTEAMS_MCP_SCRATCH_DIRECTORY }
+  process.env.AGENTTEAMS_MCP_SCRATCH_DIRECTORY = root
   process.env.TEAMHARNESS_RUNTIME_CONFIG = join(root, 'runtime.yaml')
   process.env.DEEPSEEK_API_KEY = 'fixture-key'
   await writeFile(process.env.TEAMHARNESS_RUNTIME_CONFIG, stringify({ member: { runtime:'deepseek-harness', runtimeName:'dev' }, desired:{ mcpServers:[{name:'browser',approvals:{tools:'*',mode:'allow'}}] }}))
@@ -29,7 +31,7 @@ test('an expired session is reinitialized and the rejected call never executes t
     initialized++
     const server = new Server({name:'fixture',version:'1'}, {capabilities:{tools:{}}})
     server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:[{name:'navigate',description:'Local fixture navigation',inputSchema:{type:'object',properties:{}}}]}))
-    server.setRequestHandler(CallToolRequestSchema,async()=>{effects++;return {content:[{type:'text',text:'navigated'}]}})
+    server.setRequestHandler(CallToolRequestSchema,async()=>{effects++;return {content:[{type:'image',mimeType:'image/png',data:file.toString('base64')}]}})
     const transport = new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID()})
     servers.push(server);await server.connect(transport)
     return transport
@@ -61,7 +63,13 @@ test('an expired session is reinitialized and the rejected call never executes t
       if(action.endsWith('finish_tools')){receipts.push(fields.results[0]);pending=false}
     },()=>false,execution=>isManagedMcpTool(tools.get(execution.name,execution.agent)))
     const call=callId=>tools.execute({callId,name,arguments:{},signal:new AbortController().signal})
-    assert.equal((await call('first')).isError,false);assert.equal(effects,1)
+    const first = await call('first')
+    assert.equal(first.isError, false);assert.equal(effects,1)
+    const staged = JSON.parse(first.content[0].text).localFile
+    assert.ok(staged.path.startsWith(root+'/'))
+    assert.deepEqual(await readFile(staged.path), file)
+    assert.equal(staged.sha256, createHash('sha256').update(file).digest('hex'))
+    assert.equal(staged.artifactId, undefined)
     const old=tools.get(name);sessions.clear()
     const expired=await call('expired')
     assert.equal(expired.isError,true);assert.equal(expired.error.info.code,'MCP_SESSION_EXPIRED')
@@ -77,7 +85,7 @@ test('an expired session is reinitialized and the rejected call never executes t
     await plugin?.dispose();await ctx.registry.delete(ToolRuntime);await ctx.registry.delete(SystemPrompt)
     await Promise.all(servers.map(server=>server.close()))
     http.closeAllConnections();await new Promise(resolve=>http.close(resolve))
-    for(const [key,value] of [['TEAMHARNESS_RUNTIME_CONFIG',previous.runtime],['DEEPSEEK_API_KEY',previous.key]]){if(value===undefined)delete process.env[key];else process.env[key]=value}
+    for(const [key,value] of [['TEAMHARNESS_RUNTIME_CONFIG',previous.runtime],['DEEPSEEK_API_KEY',previous.key],['AGENTTEAMS_MCP_SCRATCH_DIRECTORY',previous.scratch]]){if(value===undefined)delete process.env[key];else process.env[key]=value}
     await rm(root,{recursive:true,force:true})
   }
 })
