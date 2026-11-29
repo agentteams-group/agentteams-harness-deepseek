@@ -740,13 +740,13 @@ def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_us
                 answer = run_dsh(text, task_workspace, timeout_seconds, **kwargs)
             sync_sessions(worker_name)
             saved, answer = recovery.prepare_reply(task_id, team, answer)
-        except NativeOutputLimit:
+        except (NativeOutputLimit, TimeoutError):
             # Re-reading the same inputs creates new tool receipt IDs; it is
             # not evidence of useful progress that can reset this retry budget.
             point = (team, task_id)
-            retries = getattr(recovery, "_output_limit_retries", None)
+            retries = getattr(recovery, "_closed_turn_retries", None)
             if retries is None:
-                retries = recovery._output_limit_retries = set()
+                retries = recovery._closed_turn_retries = set()
             if point not in retries and recovery.release_failed_turn({"task_id": task_id, "team_id": team,
                     **{field: task["execution"][field] for field in ("generation", "instance_id", "process_id")}}):
                 retries.add(point)

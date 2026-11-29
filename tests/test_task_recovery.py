@@ -188,6 +188,17 @@ class RecoveryTest(unittest.TestCase):
         self.recovery.prepare_reply.assert_not_called()
         self.client.send_content.assert_not_called()
 
+    def test_closed_turn_timeout_releases_after_settled_progress(self):
+        self.run.side_effect = TimeoutError("native turn timed out")
+        self.recovery.release_failed_turn.return_value = True
+        for generation in (2, 3):
+            self.task["execution"]["generation"] = generation
+            with self.assertRaises(TimeoutError):
+                self.recover()
+        self.recovery.release_failed_turn.assert_called_once()
+        self.recovery.prepare_reply.assert_not_called()
+        self.client.send_content.assert_not_called()
+
     def test_execution_conflict_or_reassignment_prevents_model_and_reply(self):
         self.recovery.claim.side_effect = RecoveryConflict("assignment changed")
         self.recover()
