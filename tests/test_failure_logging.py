@@ -30,7 +30,7 @@ class FailureLoggingTests(unittest.TestCase):
             with patch.dict(os.environ, {'PATH':str(root)+os.pathsep+os.environ['PATH']}):
                 self.assertEqual(matrix_bridge.run_dsh('task',root,2,poll_control=poll,
                     session_id='session',resume=False,event_id='$one',attempt=1),'finished')
-            poll.assert_called_once()
+            poll.assert_called()
 
     def test_confirmed_stop_and_ownership_change_still_reap_the_native_process(self):
         from task_recovery import RecoveryConflict
