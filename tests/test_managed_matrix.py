@@ -214,9 +214,11 @@ class ManagedMatrixTest(unittest.TestCase):
             bridge.run_managed_worker(self.client, "agent", runtime, self.workspace, 10, "@agent", stop)
         self.assertEqual(self.matrix.start.call_count, 1 + registration_failures)
         if stored_intent == "control":
-            self.assertEqual(order, ["matrix.failed"] * registration_failures + ["discover", "sync", "redelivery", "claim", "scanned", "runtime.ready"])
+            self.assertEqual(order, ["matrix.failed"] * registration_failures + ["discover", "sync", "redelivery", "scanned", "runtime.ready"])
         else:
-            self.assertEqual(order, ["matrix.failed"] * registration_failures + ["discover", "sync", "claim", "scanned", "runtime.ready", "message"])
+            self.assertEqual(order[:registration_failures + 4],
+                             ["matrix.failed"] * registration_failures + ["discover", "sync", "scanned", "runtime.ready"])
+            self.assertEqual(order.count("message"), 1)
         self.assertFalse((self.workspace / "matrix-bridge-state.json").exists())
 
     def test_new_authorized_direct_room_is_joined_and_watched(self):

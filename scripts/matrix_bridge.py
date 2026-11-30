@@ -359,14 +359,17 @@ def refresh_runtime_config(worker_name: str, runtime_path: Path) -> bool:
     return True
 
 
-def sync_sessions(worker_name: str) -> None:
-    dsh_home = Path(required_env("DSH_HOME"))
-    sessions = dsh_home / "sessions"
-    if not sessions.exists():
-        return
-    prefix = required_env("AGENTTEAMS_STORAGE_PREFIX").rstrip("/")
-    mc("mirror", f"{sessions}/", f"{prefix}/agents/{worker_name}/.dsh/sessions/", "--overwrite")
+SESSION_SYNC_LOCK = threading.Lock()
 
+
+def sync_sessions(worker_name: str) -> None:
+    with SESSION_SYNC_LOCK:
+        dsh_home = Path(required_env("DSH_HOME"))
+        sessions = dsh_home / "sessions"
+        if not sessions.exists():
+            return
+        prefix = required_env("AGENTTEAMS_STORAGE_PREFIX").rstrip("/")
+        mc("mirror", f"{sessions}/", f"{prefix}/agents/{worker_name}/.dsh/sessions/", "--overwrite")
 
 def confirmed_task_handoffs(result, actor):
     common = Path(os.getenv("AGENTTEAMS_PLUGIN_DIR", "/opt/agentteams/plugins/teamharness")) / "mcp/common"
@@ -951,7 +954,9 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             receipts = []
             for call, path in zip(calls, files):
                 before_send()
-                mc("cp", str(path), output_remote_path(worker, call["id"]))
+                relative = (workspace / "outbox" / call["id"]).relative_to(Path(os.environ.get("TEAMHARNESS_WORKSPACE", workspace)))
+                prefix = required_env("AGENTTEAMS_STORAGE_PREFIX").rstrip("/")
+                mc("cp", str(path), f"{prefix}/agents/{worker}/workspace/{relative.as_posix()}")
                 event = client.send_file(room, path, source["event_id"], key + ":file:" + call["id"], before_send=before_send)
                 if not isinstance(event, str) or not event.startswith("$"):
                     raise RecoveryConflict("Matrix file delivery is unconfirmed")
@@ -1173,10 +1178,10 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                 "native_committed": start.get("process_id") == recovery.process})
         return sources
 
+    sources = ()
+
     def direct_controls(active, identity, steer):
-        # Poll the same durable feed while a direct model/tool process is live.
-        snapshot, _ = receiver.poll(0)
-        for event in pending_sources(snapshot):
+        for event in sources:
             control = event.get("execution_control") or {}
             if (event["intent"] != "control" or control.get("agent_id") != own
                     or control.get("run_id") != active["event_id"] or event["room_id"] != active["room_id"]
@@ -1209,10 +1214,9 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
 
     def task_inputs(task, team, steer):
         from runtime_control import task_supplement, admit_native_supplement, retire_native_supplement
-        snapshot, _ = receiver.poll(0)
         runtime = yaml.safe_load(runtime_path.read_text())
-        for event in pending_sources(snapshot):
-            if event['intent'] != 'message':
+        for event in sources:
+            if event['room_id'] != task['room_id'] or event['intent'] != 'message':
                 continue
             row = matrix.input(event['source_key'])
             content = row['input']['content']
@@ -1241,50 +1245,96 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         trace_event("runtime.ready", evidence="matrix_sync_and_task_scan")
         reported_ready = True
 
-    while not stop.is_set():
-        try:
-            if not registered:
-                matrix.start()
-                registered = True
-            flush_task_handoffs(worker, own)
-            refresh_runtime_config(worker, runtime_path)
-            record = yaml.safe_load(runtime_path.read_text())
-            configured_own, configured_rooms = runtime_matrix_context(runtime_path, worker, required_env("AGENTTEAMS_MATRIX_DOMAIN"))
-            if configured_own != own:
-                raise RecoveryConflict("Matrix account changed during the current Worker start")
-            tasks = recovery.discover()
-            rooms.clear()
-            rooms.update(configured_rooms)
-            for entry in tasks["tasks"]:
-                room = entry["task"].get("room_id")
-                if room:
-                    rooms.setdefault(room, "team")
-            agents = runtime_agent_user_ids(runtime_path)
-            transport = (record.get("matrix") or {}).get("transport") or {}
+    def run_message(source):
+        direct = direct_member(client, source, own, rooms, agents)
+        directory = workspace / ".rooms" / hashlib.sha256(source["room_id"].encode()).hexdigest()
+        directory.mkdir(parents=True, exist_ok=True)
+        recover_message(client, matrix, sessions, source, own, agents, worker, directory, timeout,
+            admit=lambda room, raw: classify(room, raw) == ("message", None),
+            poll_control=(lambda identity, steer: direct_controls(source, identity, steer)) if direct else None)
+
+    def run_task(tasks, entry, notifications):
+        recover_tasks(client, None, worker, workspace, timeout, own, admitted, recovery=recovery,
+                      snapshot={**tasks, "tasks": [entry]}, poll_supplements=task_inputs, source_events=notifications)
+
+    running = {}
+
+    def start_room(room, target, *args):
+        def execute():
             try:
-                snapshot, failures = receiver.poll(1000)
-            except (ValueError, OSError, RuntimeError):
-                # Matrix may be temporarily offline. Independently assigned Tasks
-                # still progress, but readiness waits for a real Matrix scan.
-                recover_tasks(client, None, worker, workspace, timeout, own, admitted, recovery=recovery, snapshot=tasks, poll_supplements=task_inputs)
-                raise
-            for room, error in failures.items():
-                trace_event("matrix.backfill.failed", room_id=room, error=str(error)[:1024])
-            sources = pending_sources(snapshot)
-            recover_tasks(client, None, worker, workspace, timeout, own, admitted, recovery=recovery, snapshot=tasks,
-                          on_scan=ready_after_scan, poll_supplements=task_inputs, source_events=[e for e in sources if e["intent"]=="task_notification" and not e["native_committed"]])
-            for source in sources:
-                if source["intent"] == "message":
-                    try:
-                        direct = direct_member(client, source, own, rooms, agents)
-                        recover_message(client, matrix, sessions, source, own, agents, worker, workspace, timeout,
-                            admit=lambda room, raw: classify(room, raw) == ("message", None),
-                            poll_control=(lambda identity, steer: direct_controls(source, identity, steer)) if direct else None)
-                    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-                        trace_event("inference.interrupted", event_id=source["event_id"], error=str(error)[:1024])
-        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-            trace_event("matrix.failed", error=str(error)[:1024])
-            stop.wait(2)
+                target(*args)
+            except Exception as error:
+                trace_event("inference.interrupted", room_id=room, error=str(error)[:1024])
+
+        thread = threading.Thread(target=execute)
+        thread.start()
+        running[room] = thread
+
+    try:
+        while not stop.is_set():
+            for room, thread in list(running.items()):
+                if not thread.is_alive():
+                    thread.join()
+                    del running[room]
+            try:
+                if not registered:
+                    matrix.start()
+                    registered = True
+                if not running:
+                    flush_task_handoffs(worker, own)
+                refresh_runtime_config(worker, runtime_path)
+                record = yaml.safe_load(runtime_path.read_text())
+                configured_own, configured_rooms = runtime_matrix_context(runtime_path, worker, required_env("AGENTTEAMS_MATRIX_DOMAIN"))
+                if configured_own != own:
+                    raise RecoveryConflict("Matrix account changed during the current Worker start")
+                tasks = recovery.discover()
+                rooms = configured_rooms
+                for entry in tasks["tasks"]:
+                    room = entry["task"].get("room_id")
+                    if room:
+                        rooms.setdefault(room, "team")
+                agents = runtime_agent_user_ids(runtime_path)
+                transport = (record.get("matrix") or {}).get("transport") or {}
+                try:
+                    snapshot, failures = receiver.poll(1000)
+                except (ValueError, OSError, RuntimeError) as error:
+                    sources = ()
+                    trace_event("matrix.failed", error=str(error)[:1024])
+                else:
+                    for room, error in failures.items():
+                        trace_event("matrix.backfill.failed", room_id=room, error=str(error)[:1024])
+                    sources = pending_sources(snapshot)
+                    ready_after_scan()
+                notifications = [source for source in sources if source["intent"] == "task_notification" and not source["native_committed"]]
+                for entry in tasks["tasks"]:
+                    if stop.is_set():
+                        break
+                    task = entry["task"]
+                    room = task.get("room_id")
+                    execution = task.get("execution") or {}
+                    identity = (entry["team_id"], task["task_id"], execution.get("generation"))
+                    checkpoint = execution.get("checkpoint") or {}
+                    if (not room or room in running
+                        or (task["status"] in {"submitted", "completed"} and checkpoint.get("delivery") != "pending")
+                        or (identity in admitted and checkpoint.get("delivery") != "pending"
+                            and not any(source["room_id"] == room and source.get("coordination_session", "").startswith(
+                                "coordination-task:" + task["task_id"] + ":") for source in notifications))):
+                        continue
+                    start_room(room, run_task, tasks, entry, notifications)
+                for source in sources:
+                    if stop.is_set():
+                        break
+                    room = source["room_id"]
+                    if source["intent"] == "message" and room not in running:
+                        start_room(room, run_message, source)
+                stop.wait(0.05)
+            except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+                trace_event("matrix.failed", error=str(error)[:1024])
+                stop.wait(2)
+    finally:
+        stop.set()
+        for thread in running.values():
+            thread.join()
     return 0
 
 

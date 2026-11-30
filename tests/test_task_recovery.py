@@ -228,7 +228,7 @@ class RecoveryTest(unittest.TestCase):
             "TEAMHARNESS_WORKSPACE": str(self.workspace), "AGENTTEAMS_MATRIX_DOMAIN": "test"}
         with patch.dict(os.environ, env, clear=True), patch.object(matrix_bridge, "STOP", stop), \
                 patch.object(matrix_bridge, "MatrixClient", return_value=self.client), \
-                patch.object(matrix_bridge.threading, "Thread"), patch.object(matrix_bridge, "recover_tasks") as recover, \
+                patch.object(matrix_bridge, "serve_health"), patch.object(matrix_bridge, "recover_tasks") as recover, \
                 patch.object(matrix_bridge, "refresh_runtime_config", return_value=False):
             self.assertEqual(matrix_bridge.main(), 0)
         self.assertEqual(self.run.call_args.args[0], "pending before startup")
@@ -252,7 +252,7 @@ class RecoveryTest(unittest.TestCase):
             "TEAMHARNESS_WORKSPACE": str(self.workspace), "AGENTTEAMS_MATRIX_DOMAIN": "test"}
         with patch.dict(os.environ, env, clear=True), patch.object(matrix_bridge, "STOP", stop), \
                 patch.object(matrix_bridge, "MatrixClient", return_value=self.client), \
-                patch.object(matrix_bridge.threading, "Thread"):
+                patch.object(matrix_bridge, "serve_health"):
             self.assertEqual(matrix_bridge.main(), 0)
         ready.assert_not_called()
         self.run.assert_called_once()
