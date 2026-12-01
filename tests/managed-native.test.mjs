@@ -258,3 +258,30 @@ test('a nested confirmed MCP error does not make its completed parent unknown', 
   assert.equal(receipts.length, 1)
   assert.equal(receipts[0].id, 'parent')
 })
+
+test('registered tool schemas reject invalid input without reserving or effecting the operation', async () => {
+  const handlers = {}, actions = [], executed = [], agent = {}
+  const registered = new Map(['edit-local', 'external'].map(name => [name, { parameters: { name } }]))
+  const validate = (schema, args) => args.path ? [] : ['missing required property "path"']
+  installExecutionGuard({ on: (name, handler) => { handlers[name] = handler },
+    get: () => ({ get: name => registered.get(name) }) },
+  agent, {event_key:'source'}, async () => {}, action => {
+    actions.push(action)
+    if (action.endsWith('begin_tools')) return 'operation'
+  }, () => false, () => false, validate)
+  const invoke = (name, args) => handlers['tools/execute'](
+    { agent, callId:name, name, arguments:args }, async () => {
+      executed.push(name)
+      return {content:[]}
+    })
+  for (const name of registered.keys()) {
+    const bad = await invoke(name,{})
+    assert.equal(bad.isError,true)
+    assert.match(bad.content[0].text,/missing required/)
+  }
+  assert.deepEqual(actions,[])
+  assert.deepEqual(executed,[])
+  await invoke('edit-local',{path:'/tmp/already-valid'})
+  assert.deepEqual(executed,['edit-local'])
+  assert.deepEqual(actions,['matrix.message.begin_tools','matrix.message.finish_tools'])
+})

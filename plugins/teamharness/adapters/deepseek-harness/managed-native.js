@@ -38,7 +38,7 @@ export function checkExecution(identity, rpc = recoveryCall) {
   return result
 }
 
-export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc = recoveryCall, isCanonicalTask = () => false, isManagedMcp = () => false) {
+export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc = recoveryCall, isCanonicalTask = () => false, isManagedMcp = () => false, validateArguments) {
   const message = Boolean(identity.event_key)
   const tools = ctx.get?.('tools')
   const fileWrite = tools?.get('write', agent)
@@ -58,6 +58,22 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     && ['write', 'edit'].includes(execution.name) && nativeSandboxTools.get(execution.name)
     && tools.get(execution.name, agent) === nativeSandboxTools.get(execution.name)
     && result.error?.info?.name === 'FsError'
+  // The SDK schema is part of the installed tool definition. A rejected
+  // argument never reaches the tool body or opens an operation to reconcile.
+  const rejectedArguments = execution => {
+    const schema = tools?.get(execution.name, agent)?.parameters
+    if (!validateArguments || !schema || execution.signal?.aborted) return
+    let violations
+    try {
+      violations = validateArguments(schema, execution.arguments, '')
+    } catch {
+      // Leave validation of SDK-unsupported schemas to the registered tool.
+      return
+    }
+    if (!violations.length) return
+    const message = 'invalid arguments: ' + violations.join('; ')
+    return { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] }
+  }
   let receiptFailure
   ctx.on('agent/request', async (_request, next) => {
     if (receiptFailure) throw receiptFailure
@@ -74,6 +90,8 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     if (execution.agent !== agent) throw new Error('Untracked nested Agent tool execution')
     if (execution.parent) {
       if (!active || execution.rootCallId !== active) throw new Error('Native tool parent lost ownership')
+      const rejection = rejectedArguments(execution)
+      if (rejection) return rejection
       return Promise.resolve().then(next).then(result => {
         if (!result || (result.isError && !terminalMcpFailure(execution, result) && !terminalFileFailure(execution, result) && !terminalReadFailure(execution, result)) || execution.signal?.aborted) uncertain = true
         return result
@@ -84,6 +102,8 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
       await beforeRequest()
       if (!message) checkExecution(identity, rpc)
       if (isCanonicalTask(execution)) return next()
+      const rejection = rejectedArguments(execution)
+      if (rejection) return rejection
       const call = { id: execution.callId, name: execution.name, arguments: execution.arguments }
       if (isManagedMcp(execution)) call.pre_effect_error_codes = ['MCP_SESSION_EXPIRED']
       // DSH's local writer refuses an unobserved overwrite before modifying the target.
