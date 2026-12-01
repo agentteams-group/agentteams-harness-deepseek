@@ -245,10 +245,11 @@ async function run(ctx, config, io) {
       beforeSteer: async request => {
         if (!request.source_key) return
         const source = recoveryCall('matrix.native.get', { event_key: request.source_key }).input
+        const groupControl = source.intent === 'control' && source.input.type === 'com.agentteams.group_control'
         if (source.room_id !== process.env.TEAMHARNESS_MATRIX_ROOM_ID ||
             // Task supplements arrive through the private bridge socket after
             // Core authorizes their sender; direct controls retain the DM owner.
-            (( !identity || identity.event_key) && source.input.sender !== process.env.TEAMHARNESS_MATRIX_SENDER) ||
+            (!groupControl && (!identity || identity.event_key) && source.input.sender !== process.env.TEAMHARNESS_MATRIX_SENDER) ||
             source.event_id !== request.event_id) throw new Error('Steering source changed')
         const native = userMessage(JSON.stringify(source), messageId('agentteams-source-v1:' + request.event_id, 1),
           { kind: 'plugin', plugin: 'agentteams.matrix-source' })

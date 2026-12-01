@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 
 from bridge_state import BridgeState
@@ -890,12 +891,20 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     if source["kind"] != "text":
         prompt, _ = materialize_attachment(source, client, workspace, int(os.getenv("AGENTTEAMS_MATRIX_ATTACHMENT_MAX_BYTES", 25 * 1024 * 1024)))
         task += "\n" + prompt
+    group = None
+    group_stop = None
+    if not source.get("coordination_session") and not poll_control and find_spec("group_matrix"):
+        from group_matrix import GroupRun
+        group = GroupRun.start("deepseek-harness", source["room_id"], source["sender"],
+                               progress_run_id(identity), request=lambda *args: client.request(*args, timeout=5))
+    waiting = []
     def new_prompt():
         if task_control:
             return task
         history = raw_room_history(client, matrix, own, source["room_id"], source["event_id"], admit)
         return task + ("\nEarlier Matrix messages:\n" + json.dumps(history, ensure_ascii=False) if history else "")
     def stopped(steer):
+        nonlocal group_stop
         from task_recovery import RecoveryUnavailable
         try:
             current = matrix._message_owned(identity)
@@ -903,19 +912,49 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             return False
         except RecoveryConflict:
             return True
-        return current["execution"]["state"] in {"cancelled", "released"} or bool(poll_control and poll_control(identity, steer))
+        if current["execution"]["state"] in {"cancelled", "released"} or (poll_control and poll_control(identity, steer)):
+            return True
+        if group:
+            waiting.extend(group.poll())
+            while waiting:
+                control = waiting[0]
+                if control["action"] == "stop":
+                    group_stop = waiting.pop(0)
+                    return True
+                waiting.pop(0)
+                result = steer({**control, "source_key": control["key"]})
+                if result is None:
+                    waiting.insert(0, control)
+                    break
+                group.settle(control, "accepted" if result else "rejected", "" if result else "run_ended")
+        return False
     before = snapshot_outbox(workspace)
     kwargs = dict(session_id=ref, resume=reuse, identity=identity, source_key=key,
         room_id=source["room_id"], sender=source["sender"], source_event_ids=[source["event_id"]],
         event_id=f"recovery:{key}:{identity['generation']}:{claim['checkpoint_digest']}", attempt=1, poll_control=stopped,
         protocol_meta=source.get("_task_protocol_meta") or {"otel_carrier": source.get("otel_carrier", {})})
+    group_status = "failed"
     try:
-        text = run_dsh(task if reuse else new_prompt(), workspace, timeout, **kwargs)
-    except MissingNativeSession:
-        if not reuse:
+        try:
+            text = run_dsh(task if reuse else new_prompt(), workspace, timeout, **kwargs)
+        except MissingNativeSession:
+            if not reuse:
+                raise
+            ref = "session-message-" + uuid.uuid4().hex
+            text = run_dsh(new_prompt(), workspace, timeout, **{**kwargs, "session_id":ref, "resume":False})
+        group_status = "completed"
+    except InterruptedError:
+        if not group_stop:
             raise
-        ref = "session-message-" + uuid.uuid4().hex
-        text = run_dsh(new_prompt(), workspace, timeout, **{**kwargs, "session_id":ref, "resume":False})
+        matrix.message_cancel(identity)
+        group_status = "stopped"
+        group.settle(group_stop, "stopped")
+        return
+    finally:
+        if group:
+            for control in waiting:
+                group.settle(control, "rejected", "run_ended")
+            group.close(group_status)
     matrix.message_current(identity)
     sync_sessions(worker)
     outputs = changed_outbox_files(workspace, before)

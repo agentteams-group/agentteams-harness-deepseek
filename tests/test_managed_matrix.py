@@ -1,5 +1,6 @@
 import os
 import json
+from importlib.util import find_spec
 from pathlib import Path
 import sys
 import tempfile
@@ -113,6 +114,27 @@ class ManagedMatrixTest(unittest.TestCase):
         self.assertEqual(native.call_args.kwargs["identity"], self.identity)
         self.assertEqual(timeline, [("save", self.identity, "answer"), ("send",)])
         self.sessions.remember.assert_not_called()
+
+    @unittest.skipUnless(find_spec("group_matrix"), "shared group control protocol unavailable")
+    def test_group_steer_and_stop_use_the_same_dsh_process(self):
+        group = Mock()
+        steer = {"action": "steer", "key": "supplement", "event_id": "$steer", "body": "updated input"}
+        stop = {"action": "stop", "event_id": "$stop"}
+        group.poll.return_value = [steer, stop]
+        self.matrix._message_owned.return_value = {"execution": {"state": "running"}}
+        apply = Mock(return_value=True)
+
+        def run(*args, poll_control, **kwargs):
+            self.assertTrue(poll_control(apply))
+            raise InterruptedError()
+
+        with patch("group_matrix.GroupRun.start", return_value=group), patch.object(bridge, "run_dsh", side_effect=run) as native:
+            self.recover()
+        native.assert_called_once()
+        apply.assert_called_once_with({**steer, "source_key": "supplement"})
+        self.matrix.message_cancel.assert_called_once_with(self.identity)
+        self.assertEqual([call.args[:2] for call in group.settle.call_args_list], [(steer, "accepted"), (stop, "stopped")])
+        group.close.assert_called_once_with("stopped")
 
     def test_verified_task_controls_do_not_replay_room_or_raw_envelope(self):
         self.native.update(body="核对最终交付", kind="text",
