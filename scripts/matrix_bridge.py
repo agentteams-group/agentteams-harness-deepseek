@@ -3,6 +3,15 @@
 
 from __future__ import annotations
 
+try:
+    from autonomous_checks import tracks_native_activity
+except ModuleNotFoundError as error:
+    if error.name != "autonomous_checks":
+        raise
+
+    def tracks_native_activity(target):
+        return target
+
 import hashlib
 import json
 import os
@@ -427,6 +436,7 @@ def dsh_error_detail(stderr: str, returncode: int) -> str:
     return useful[-1] if useful else f"exit {returncode}"
 
 
+@tracks_native_activity
 def run_dsh(
     task: str,
     workspace: Path,
