@@ -9,6 +9,7 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { matrixEventMessageId } from './message-id.js'
 import { executeTaskAttempt } from './turn.js'
 import { openSteering } from './steering.js'
@@ -224,7 +225,8 @@ async function run(ctx, config, io) {
     let receiptCheckpoint = Promise.resolve()
     if (identity) installExecutionGuard(ctx, agent, identity, () => receiptCheckpoint, recoveryCall,
       execution => Boolean(publicTask?.nativeExecute) && ctx.get('tools').get(execution.name, agent)?.execute === publicTask.nativeExecute,
-      execution => isManagedMcpTool(ctx.get('tools').get(execution.name, agent)))
+      execution => isManagedMcpTool(ctx.get('tools').get(execution.name, agent)),
+      validateJsonSchemaValue)
     else ctx.on('agent/request', async (_request, next) => { await receiptCheckpoint; return next() })
     ctx.on('session/event', (session, event) => {
       if (session === agent.session && process.env.AGENTTEAMS_LOG_CAPTURED === '1') {

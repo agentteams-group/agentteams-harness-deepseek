@@ -70,6 +70,42 @@ class DeepSeekHarnessEntrypointTest(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("no LLM credential available", completed.stdout + completed.stderr)
 
+    def test_runtime_download_retries_truncated_yaml_before_publishing(self):
+        import sys
+        import tempfile
+
+        source = ENTRYPOINT.read_text()
+        bootstrap = source[source.index('log "Pulling controller-projected runtime state"'):
+                           source.index("export TEAMHARNESS_DSH_MODEL=")]
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory)
+            destination = local / "runtime.yaml"
+            destination.write_text("member: {runtime: codex}\n")
+            script = """
+log() { :; }
+sleep() { :; }
+mc() {
+    if [[ "$1" = mirror ]]; then
+        return 0
+    fi
+    [[ "$1" = cat ]] || return 1
+    if [[ ! -e "$ATTEMPTS" ]]; then
+        printf '%s\n' first >> "$ATTEMPTS"
+        printf "team: {name: 'truncated"
+    else
+        printf '%s\n' second >> "$ATTEMPTS"
+        printf '%s\n' 'member: {runtime: deepseek-harness}'
+    fi
+}
+""" + bootstrap.replace("/opt/agentteams/scripts/runtime_env.py", str(ENTRYPOINT.with_name("runtime_env.py")))
+            result = subprocess.run(["bash", "-e", "-c", script], text=True, capture_output=True, timeout=10,
+                                    env={**os.environ, "REMOTE_WORKER": "agentteams/fixture", "RUNTIME_DIR": directory,
+                                         "RUNTIME_CONFIG": str(destination), "TEAMHARNESS_PYTHON": sys.executable,
+                                         "ATTEMPTS": str(local / "attempts")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(destination.read_text(), "member: {runtime: deepseek-harness}\n")
+            self.assertEqual((local / "attempts").read_text().splitlines(), ["first", "second"])
+
     def test_builtin_mcp_workspace_is_bound_without_model_supplied_paths(self):
         import sys
         lines = [line for line in ENTRYPOINT.read_text().splitlines()

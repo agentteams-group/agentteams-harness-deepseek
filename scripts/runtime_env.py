@@ -90,7 +90,16 @@ def deepseek_base_url(explicit_url: str, agentteams_gateway_url: str, runtime_ga
 
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
-    if command == "model":
+    if command == "validate":
+        import yaml
+
+        try:
+            record = yaml.safe_load(Path(sys.argv[2]).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            raise SystemExit(1)
+        if not isinstance(record, dict) or not record:
+            raise SystemExit(1)
+    elif command == "model":
         runtime_path = Path(sys.argv[2])
         fallback = sys.argv[3] if len(sys.argv) > 3 else ""
         model, _ = desired_model(runtime_path)
@@ -102,4 +111,4 @@ if __name__ == "__main__":
         runtime_gateway = desired_model(runtime_path)[1] if runtime_path is not None else ""
         print(deepseek_base_url(explicit, gateway, runtime_gateway))
     else:
-        raise SystemExit("usage: runtime_env.py model RUNTIME_YAML [FALLBACK] | base-url EXPLICIT_URL GATEWAY_URL [RUNTIME_YAML]")
+        raise SystemExit("usage: runtime_env.py validate RUNTIME_YAML | model RUNTIME_YAML [FALLBACK] | base-url EXPLICIT_URL GATEWAY_URL [RUNTIME_YAML]")

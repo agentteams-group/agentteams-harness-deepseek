@@ -60,18 +60,19 @@ unset DSH_LLM_CREDENTIAL
 
 log "Pulling controller-projected runtime state"
 RETRY=0
-until mc mirror "${REMOTE_WORKER}/runtime/" "${RUNTIME_DIR}/" --overwrite >/dev/null 2>&1; do
+RUNTIME_DOWNLOAD="${RUNTIME_CONFIG}.download"
+until mc mirror "${REMOTE_WORKER}/runtime/" "${RUNTIME_DIR}/" --overwrite --exclude 'runtime.yaml' >/dev/null 2>&1 \
+    && (umask 077; mc cat "${REMOTE_WORKER}/runtime/runtime.yaml" > "${RUNTIME_DOWNLOAD}") \
+    && "${TEAMHARNESS_PYTHON}" /opt/agentteams/scripts/runtime_env.py validate "${RUNTIME_DOWNLOAD}"; do
     RETRY=$((RETRY + 1))
     if [ "${RETRY}" -ge 12 ]; then
+        rm -f "${RUNTIME_DOWNLOAD}"
         log "ERROR: runtime state is unavailable after ${RETRY} attempts"
         exit 1
     fi
     sleep 5
 done
-if [ ! -s "${RUNTIME_CONFIG}" ]; then
-    log "ERROR: ${RUNTIME_CONFIG} is missing"
-    exit 1
-fi
+mv -f "${RUNTIME_DOWNLOAD}" "${RUNTIME_CONFIG}"
 
 export TEAMHARNESS_DSH_MODEL="$(python3 /opt/agentteams/scripts/runtime_env.py model "${RUNTIME_CONFIG}" "${TEAMHARNESS_DSH_MODEL:-deepseek-v4-flash}")"
 # Your bridge resolves the current projected gateway per turn; preserve an
