@@ -658,6 +658,54 @@ def task_stopped(recovery, task_id, team, source):
         current.get(k) != source[k] for k in ("runtime", "instance_id", "process_id", "generation"))
 
 
+def report_task_stop(identity):
+    common = Path(os.getenv("AGENTTEAMS_PLUGIN_DIR", "/opt/agentteams/plugins/teamharness")) / "mcp/common"
+    if str(common) not in sys.path:
+        sys.path.insert(0, str(common))
+    from task_cli import run
+    from task_receipt import task_receipt
+
+    result = run({"action": "submit", "taskId": identity["task_id"], "team": identity["team_id"],
+                  "status": "BLOCKED", "summary": "An authorized operator stopped the current execution."})
+    return (task_receipt(result, identity["task_id"], "submit") is not None
+            and result["task"].get("resultStatus") == "BLOCKED")
+
+
+class TaskRoomControls:
+    def __init__(self, client, room, sender, identity):
+        self.client, self.room, self.sender, self.identity = client, room, sender, identity
+        self.group = self.stop = None
+        self.pending = []
+        self.next_start = 0
+
+    def poll(self, steer):
+        if not self.group and time.monotonic() >= self.next_start and find_spec("group_matrix"):
+            from group_matrix import GroupRun
+            self.next_start = time.monotonic() + 2
+            self.group = GroupRun.start("deepseek-harness", self.room, self.sender, progress_run_id(self.identity),
+                                        request=lambda *args: self.client.request(*args, timeout=5), task=self.identity)
+        if not self.group:
+            return False
+        self.pending.extend(self.group.poll())
+        while self.pending:
+            control = self.pending[0]
+            if control["action"] == "stop":
+                self.stop = self.pending.pop(0)
+                return True
+            accepted = steer({**control, "source_key": control["key"]})
+            if accepted is None:
+                break
+            self.pending.pop(0)
+            self.group.settle(control, "accepted" if accepted else "rejected", "" if accepted else "run_ended")
+        return False
+
+    def close(self, status):
+        if self.group:
+            for control in self.pending:
+                self.group.settle(control, "rejected", "run_ended")
+            self.group.close(status)
+
+
 def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_user_id, admitted,
                   *, source_events=(), recovery=None, snapshot=None, on_scan=None, poll_supplements=None):
     from task_recovery import Recovery, RecoveryConflict, enabled
@@ -739,10 +787,14 @@ def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_us
             if digest:
                 sessions.remember(work, view, task["execution"], session_id, digest, int(time.time()) + 86400)
             continue
+        controls = TaskRoomControls(client, task["room_id"], kwargs["sender"], kwargs["identity"])
+        kwargs["poll_control"] = lambda steer: (task_stopped(recovery, task_id, team, task["execution"])
+            or controls.poll(steer) or bool(poll_supplements and poll_supplements(task, team, steer)))
         text = recovery.resume_text({**task, "team_id": team, "spec": claimed["spec"]})
         # Reserve before execution. An unknown tool failure must not enter the
         # ordinary Matrix event retry loop or start another turn in this boot.
         admitted.add(admission)
+        control_status = "failed"
         try:
             try:
                 answer = run_dsh(text, task_workspace, timeout_seconds, **kwargs)
@@ -754,6 +806,17 @@ def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_us
                 answer = run_dsh(text, task_workspace, timeout_seconds, **kwargs)
             sync_sessions(worker_name)
             saved, answer = recovery.prepare_reply(task_id, team, answer)
+            control_status = "completed"
+        except InterruptedError:
+            if not controls.stop:
+                recovery.interrupted(task_id, team)
+                raise
+            if not report_task_stop(kwargs["identity"]):
+                controls.group.settle(controls.stop, "rejected", "task_report_unconfirmed")
+                raise RecoveryConflict("Interrupted Task report could not be confirmed")
+            controls.group.settle(controls.stop, "stopped")
+            control_status = "stopped"
+            continue
         except NativeOutputLimit:
             # The native runner already continued from the saved session once.
             # Leave the verified checkpoint for a later explicit continuation.
@@ -772,6 +835,8 @@ def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_us
         except Exception:
             recovery.interrupted(task_id, team)
             raise
+        finally:
+            controls.close(control_status)
         cp = saved["execution"]["checkpoint"]
         if cp.get("delivery") != "delivered":
             saved = publish_task_reply(client, recovery, {**task, "execution": saved["execution"]}, team, own_user_id, answer)
