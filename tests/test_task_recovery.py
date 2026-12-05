@@ -102,6 +102,30 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.state.next_batch, "retained-cursor")
         self.assertEqual(self.state.data["events"]["$backlog"]["status"], "queued")
 
+    def test_task_room_steers_and_stops_the_current_execution(self):
+        steer = {"action": "steer", "event_id": "$steer", "key": "input", "body": "Retain progress"}
+        stop = {"action": "stop", "event_id": "$stop", "key": "stop"}
+        group, enqueue_native = Mock(), Mock(return_value=True)
+        group.poll.return_value = [steer, stop]
+
+        def interrupted(*args, **kwargs):
+            self.assertTrue(kwargs["poll_control"](enqueue_native))
+            raise InterruptedError("Native process was reaped")
+
+        self.run.side_effect = interrupted
+        with (
+            patch("group_matrix.GroupRun.start", return_value=group) as advertise,
+            patch("matrix_bridge.report_task_stop", return_value=True) as report,
+        ):
+            self.recover()
+        current = self.run.call_args.kwargs["identity"]
+        self.assertEqual(advertise.call_args.kwargs["task"], current)
+        report.assert_called_once_with(current)
+        enqueue_native.assert_called_once_with({**steer, "source_key": "input"})
+        self.assertEqual([call.args[:2] for call in group.settle.call_args_list], [(steer, "accepted"), (stop, "stopped")])
+        group.close.assert_called_once_with("stopped")
+        self.recovery.prepare_reply.assert_not_called()
+
     def test_native_sandbox_uses_assigned_task_directory(self):
         shared = self.workspace / "shared"
         with patch.dict(os.environ, {"TEAMHARNESS_SHARED_DIR": str(shared)}):
