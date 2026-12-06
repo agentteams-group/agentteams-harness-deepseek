@@ -69,7 +69,7 @@ class BridgeState:
             self.data["events"][event_id] = record
         else:
             attempts = max(1, int(record.get("attempts") or 0))
-            if record.get("status") == "failed":
+            if record.get("status") in {"failed", "processing"} and self.answer_for(event_id) is None:
                 attempts += 1
             record["attempts"] = attempts
         record["status"] = "processing"

@@ -4,13 +4,14 @@ import tempfile
 import unittest
 import urllib.parse
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from matrix_bridge import (  # noqa: E402
     BridgeState,
     MatrixClient,
+    deliver_exhausted_event,
     dsh_error_detail,
     materialize_attachment,
     manager_allowed_senders,
@@ -853,7 +854,7 @@ class DeliveryReliabilityTest(unittest.TestCase):
             self.assertTrue(restarted.is_completed("$task"))
             self.assertEqual(restarted.answer_for("$task"), ("done", ["result.txt"]))
 
-    def test_processing_event_reuses_attempt_after_bridge_restart(self):
+    def test_processing_event_keeps_previous_attempt_after_bridge_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "matrix-bridge-state.json"
             first = BridgeState.load(path)
@@ -862,7 +863,7 @@ class DeliveryReliabilityTest(unittest.TestCase):
 
             restarted = BridgeState.load(path)
 
-            self.assertEqual(restarted.begin_event("$task", "!team:matrix.local"), 1)
+            self.assertEqual(restarted.begin_event("$task", "!team:matrix.local"), 2)
 
     def test_failed_event_keeps_retry_count_across_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -882,6 +883,27 @@ class DeliveryReliabilityTest(unittest.TestCase):
             self.assertEqual(second.begin_event("$task", "!team:matrix.local"), 3)
             second.mark_failure("$task", "permanent failure")
             self.assertFalse(second.should_retry("$task", max_attempts=3))
+
+    def test_exhausted_private_message_retries_only_the_failure_delivery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "matrix-bridge-state.json"
+            state = BridgeState.load(path)
+            event = {"event_id": "$dm", "room_id": "!private:matrix.local", "sender": "@person:matrix.local"}
+            own = "@manager:matrix.local"
+            for _ in range(3):
+                state.begin_event(event["event_id"], event["room_id"])
+            state.save()
+            client = Mock()
+            client.send_text.side_effect = [TimeoutError("lost ACK"), "$failure"]
+            with self.assertRaises(TimeoutError):
+                deliver_exhausted_event(client, state, event, own, set(), 3)
+            state = BridgeState.load(path)
+            self.assertTrue(deliver_exhausted_event(client, state, event, own, set(), 3))
+            self.assertEqual(client.send_text.call_count, 2)
+            self.assertEqual(*client.send_text.call_args_list)
+            self.assertEqual(client.send_text.call_args.args[3], "$dm:failure")
+            self.assertTrue(state.is_completed("$dm"))
+            self.assertTrue(state.should_retry("$next", 3))
 
     @patch("matrix_bridge.mc")
     def test_pending_output_is_staged_and_can_be_restored_after_restart(self, mocked_mc):
