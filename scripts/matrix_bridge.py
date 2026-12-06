@@ -1452,6 +1452,23 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
     return 0
 
 
+def deliver_exhausted_event(client, state, event, own, agents, max_attempts):
+    event_id = event["event_id"]
+    if state.answer_for(event_id) is not None or state.should_retry(event_id, max_attempts):
+        return False
+    failure = "处理失败：多次尝试后仍未完成，已停止重试。"
+    source_agent = source_agent_reply_user_id(event, agents, own)
+    failure_event_id = client.send_text(
+        event["room_id"], failure, event_id, f"{event_id}:failure",
+        reply_mention_user_ids(event, failure, agents, own), bool(source_agent),
+        run_id=progress_run_id(room=event["room_id"], event_id=event_id),
+        **({"progress_only": True} if event.get("coordination_session") else {}),
+    )
+    state.mark_completed(event_id, failure_event_id)
+    state.save()
+    return True
+
+
 def main() -> int:
     worker_name = required_env("AGENTTEAMS_WORKER_NAME")
     runtime_path = Path(required_env("TEAMHARNESS_RUNTIME_CONFIG"))
@@ -1540,6 +1557,9 @@ def main() -> int:
                 if control is not None and (not isinstance(control, dict) or control.get("action") != "steer" or control.get("agent_id") != own_user_id):
                     state.mark_completed(event["event_id"], "")
                     state.save()
+                    continue
+                if deliver_exhausted_event(client, state, event, own_user_id, agent_user_ids, max_attempts):
+                    push_runtime_state(worker_name, state_path)
                     continue
                 session_id, resume = state.session_for(event.get("coordination_session", event["room_id"]))
                 trace_event("message.received", room_id=event["room_id"], event_id=event["event_id"], sender=event["sender"])
@@ -1654,21 +1674,11 @@ def main() -> int:
                         batch_complete = False
                         STOP.wait(delay)
                         break
-                    failure = f"DeepSeek Harness 任务执行失败（已重试 {attempts} 次）：{error}"
-                    source_agent = source_agent_reply_user_id(event, agent_user_ids, own_user_id)
-                    failure_event_id = client.send_text(
-                        event["room_id"],
-                        failure,
-                        event["event_id"],
-                        f"{event['event_id']}:failure",
-                        reply_mention_user_ids(event, failure, agent_user_ids, own_user_id),
-                        bool(source_agent),
-                        run_id=progress_run_id(room=event["room_id"], event_id=event["event_id"]),
-                        **({"progress_only": True} if event.get("coordination_session") else {}),
-                    )
-                    state.mark_completed(event["event_id"], failure_event_id)
-                    state.save()
-                    push_runtime_state(worker_name, state_path)
+                    if deliver_exhausted_event(client, state, event, own_user_id, agent_user_ids, max_attempts):
+                        push_runtime_state(worker_name, state_path)
+                    else:
+                        batch_complete = False
+                        break
             if not batch_complete:
                 continue
             next_batch = str(payload.get("next_batch") or "")
