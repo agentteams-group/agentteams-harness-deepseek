@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 // A receipt means the native inbox was flushed, not that a tool was cancelled.
 export async function openSteering(path, agent, { message, flush, beforeSteer = async () => {} }) {
   if (!path) return { close: async () => {} }
-  const accepted = new Map()
+  const inputs = new Map()
   let pending = Promise.resolve()
   const server = createServer(socket => {
     let input = ''
@@ -19,19 +19,27 @@ export async function openSteering(path, agent, { message, flush, beforeSteer = 
         if (typeof request.event_id !== 'string' || typeof request.body !== 'string' || !request.body.trim()) {
           throw new Error('Invalid steering input')
         }
-        if (accepted.has(request.event_id)) {
-          if (accepted.get(request.event_id) !== request.body) throw new Error('Steering event changed')
-          return true
+        let entry = inputs.get(request.event_id)
+        if (entry) {
+          if (entry.body !== request.body) throw new Error('Steering event changed')
+          if (entry.committed) return { accepted: true }
+        } else {
+          if (agent.status === 'idle') return { accepted: false }
+          await beforeSteer(request)
+          if (agent.status === 'idle') return { accepted: false }
+          agent.steer(message(request))
+          entry = { body: request.body, committed: false }
+          inputs.set(request.event_id, entry)
         }
-        if (agent.status === 'idle') return false
-        await beforeSteer(request)
-        if (agent.status === 'idle') return false
-        agent.steer(message(request))
-        await flush()
-        accepted.set(request.event_id, request.body)
-        return true
+        try {
+          await flush(request)
+        } catch (error) {
+          return { retry: true, error: String(error) }
+        }
+        entry.committed = true
+        return { accepted: true }
       })
-      pending.then(ok => socket.end(JSON.stringify({ accepted: ok }) + '\n'),
+      pending.then(receipt => socket.end(JSON.stringify(receipt) + '\n'),
         error => socket.end(JSON.stringify({ error: String(error) }) + '\n'))
     })
   })

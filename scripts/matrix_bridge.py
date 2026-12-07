@@ -536,6 +536,8 @@ def _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, ev
                         raise RuntimeError("Native steering receipt was lost")
                     response += part
                 receipt = json.loads(response)
+                if receipt.get("retry"):
+                    raise RecoveryUnavailable(receipt["error"])
                 if receipt.get("error"):
                     raise RuntimeError(receipt["error"])
                 return receipt["accepted"]
@@ -968,6 +970,10 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         task += "\n" + prompt
     group = None
     group_stop = None
+    direct_stop = False
+    direct = poll_control is not None
+    if direct:
+        execution_status(client, source, "running")
     if not source.get("coordination_session") and not poll_control and find_spec("group_matrix"):
         from group_matrix import GroupRun
         group = GroupRun.start("deepseek-harness", source["room_id"], source["sender"],
@@ -979,7 +985,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         history = raw_room_history(client, matrix, own, source["room_id"], source["event_id"], admit)
         return task + ("\nEarlier Matrix messages:\n" + json.dumps(history, ensure_ascii=False) if history else "")
     def stopped(steer):
-        nonlocal group_stop
+        nonlocal direct_stop, group_stop
         from task_recovery import RecoveryUnavailable
         try:
             current = matrix._message_owned(identity)
@@ -987,7 +993,10 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             return False
         except RecoveryConflict:
             return True
-        if current["execution"]["state"] in {"cancelled", "released"} or (poll_control and poll_control(identity, steer)):
+        if current["execution"]["state"] in {"cancelled", "released"}:
+            return True
+        if poll_control and poll_control(identity, steer):
+            direct_stop = True
             return True
         if group:
             waiting.extend(group.poll())
@@ -996,11 +1005,10 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
                 if control["action"] == "stop":
                     group_stop = waiting.pop(0)
                     return True
-                waiting.pop(0)
                 result = steer({**control, "source_key": control["key"]})
                 if result is None:
-                    waiting.insert(0, control)
                     break
+                waiting.pop(0)
                 group.settle(control, "accepted" if result else "rejected", "" if result else "run_ended")
         return False
     before = snapshot_outbox(workspace)
@@ -1019,17 +1027,21 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             text = run_dsh(new_prompt(), workspace, timeout, **{**kwargs, "session_id":ref, "resume":False})
         group_status = "completed"
     except InterruptedError:
-        if not group_stop:
+        if not group_stop and not direct_stop:
             raise
         matrix.message_cancel(identity)
+        sync_sessions(worker)
         group_status = "stopped"
-        group.settle(group_stop, "stopped")
+        if group_stop:
+            group.settle(group_stop, "stopped")
         return
     finally:
         if group:
             for control in waiting:
                 group.settle(control, "rejected", "run_ended")
             group.close(group_status)
+        if direct:
+            execution_status(client, source, group_status)
     matrix.message_current(identity)
     sync_sessions(worker)
     outputs = changed_outbox_files(workspace, before)
@@ -1294,7 +1306,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
 
     sources = ()
 
-    def direct_controls(active, identity, steer):
+    def direct_controls(active, steer):
         for event in sources:
             control = event.get("execution_control") or {}
             if (event["intent"] != "control" or control.get("agent_id") != own
@@ -1302,28 +1314,12 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     or event["sender"] != active["sender"] or not direct_member(client, event, own, rooms, agents)):
                 continue
             if control.get("action") == "stop":
-                matrix.message_cancel(identity)
+                execution_status(client, active, "stopping")
                 return True
-            if control.get("action") == "steer":
-                entry = matrix.message_current(identity)
-                cp = dict(entry["execution"].get("checkpoint") or {})
-                marker = "steer:" + event["source_key"]
-                steps = cp.get("completed_steps") or []
-                if marker not in steps:
-                    accepted = steer(event)
-                    if accepted is None:
-                        continue
-                    if accepted:
-                        cp.update(version=cp.get("version", 0) + 1, completed_steps=[*steps, marker])
-                        matrix.message_checkpoint(identity, cp)
-                        control_turn = matrix.message_claim(event["source_key"])
-                        if control_turn["recovery"] == "resume":
-                            matrix.message_cancel(control_turn["identity"])
-                        continue
-                    cp.update(version=cp.get("version", 0) + 1, completed_steps=[*steps, marker],
-                              remaining_steps=[*(cp.get("remaining_steps") or []), event["body"]])
-                    matrix.message_checkpoint(identity, cp)
-                    return True
+            if control.get("action") == "steer" and not event["native_committed"]:
+                # The native adapter commits the supplementary source itself.
+                # The active message's checkpoint may belong to a tool batch.
+                steer(event)
         return False
 
     def task_inputs(task, team, steer):
@@ -1365,7 +1361,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         directory.mkdir(parents=True, exist_ok=True)
         recover_message(client, matrix, sessions, source, own, agents, worker, directory, timeout,
             admit=lambda room, raw: classify(room, raw) == ("message", None),
-            poll_control=(lambda identity, steer: direct_controls(source, identity, steer)) if direct else None)
+            poll_control=(lambda _, steer: direct_controls(source, steer)) if direct else None)
 
     def run_task(tasks, entry, notifications):
         recover_tasks(client, None, worker, workspace, timeout, own, admitted, recovery=recovery,

@@ -11,11 +11,15 @@ test('native steering is ordered, persisted and deduplicated without cancellatio
   const path = join(directory, 'control.sock')
   const received = []
   let flushed = 0
+  let failFlush = false
   const persistedSources = []
   const agent = { status: 'running', steer: message => received.push(message) }
   const server = await openSteering(path, agent, {
     message: request => ({ id: request.event_id, text: request.body }),
-    flush: async () => { flushed++ },
+    flush: async () => {
+      if (failFlush) throw new Error('session flush failed')
+      flushed++
+    },
     beforeSteer: async request => {
       persistedSources.push(request.event_id)
       if (request.event_id === '$race') agent.status = 'idle'
@@ -32,9 +36,9 @@ test('native steering is ordered, persisted and deduplicated without cancellatio
   })
   try {
     for (const event_id of ['$one', '$two', '$one']) {
-      assert.deepEqual(await send({ event_id, body: event_id }), { accepted: true })
+      assert.deepEqual(await send({ event_id, body: 'same text' }), { accepted: true })
     }
-    assert.deepEqual(received, [{ id: '$one', text: '$one' }, { id: '$two', text: '$two' }])
+    assert.deepEqual(received, [{ id: '$one', text: 'same text' }, { id: '$two', text: 'same text' }])
     assert.equal(flushed, 2)
     assert.deepEqual(persistedSources, ['$one', '$two'])
     assert.deepEqual(await send({ event_id: '$race', body: 'persisted before native completion' }), { accepted: false })
@@ -43,6 +47,13 @@ test('native steering is ordered, persisted and deduplicated without cancellatio
     agent.status = 'idle'
     assert.deepEqual(await send({ event_id: '$late', body: 'late' }), { accepted: false })
     assert.equal(received.length, 2)
+
+    agent.status = 'running'
+    failFlush = true
+    assert.match((await send({ event_id: '$retry', body: 'same text' })).error, /session flush failed/)
+    failFlush = false
+    assert.deepEqual(await send({ event_id: '$retry', body: 'same text' }), { accepted: true })
+    assert.equal(received.filter(input => input.id === '$retry').length, 1)
   } finally {
     await server.close()
     await rm(directory, { recursive: true })

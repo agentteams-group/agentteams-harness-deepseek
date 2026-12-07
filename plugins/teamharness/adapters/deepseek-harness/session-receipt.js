@@ -3,7 +3,9 @@ import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 export async function checkpointInput(session, event, { id, eventId, roomId, workspace, flush, sourceEventIds = [] }) {
-  if (event?.type !== 'user/message' || event.data.id !== id || !eventId || !roomId) return false
+  const pending = event?.type === 'agent/inbox/spliced' && event.data.target === 'next-step' &&
+    event.data.inserted.some(message => message.id === id)
+  if ((!pending && (event?.type !== 'user/message' || event.data.id !== id)) || !eventId || !roomId) return false
   await flush(session)
   const directory = join(workspace, '.agentteams', 'dsh-checkpoints')
   await mkdir(directory, { recursive: true })

@@ -211,15 +211,20 @@ async function run(ctx, config, io) {
       }
     }
     const id = messageId(config.eventId, config.attempt)
+    const flushInput = async (session, inputId, steering = false) => {
+      await sessions.flush(session)
+      const saved = await ctx.get('sessionPersistence').loadStored(session.id)
+      const hasInput = event => (event.type === 'user/message' && event.data.id === inputId) ||
+        (steering && event.type === 'agent/inbox/spliced' && event.data.target === 'next-step' &&
+          event.data.inserted.some(message => message.id === inputId))
+      const expected = session.events.find(hasInput)
+      const physical = saved?.events.find(hasInput)
+      if (!physical || !isDeepStrictEqual(physical.data, expected?.data)) throw new Error('Native Matrix input is not durable')
+      return physical
+    }
     const receipt = {
       id, eventId: config.eventId, roomId: process.env.TEAMHARNESS_MATRIX_ROOM_ID,
-      workspace: process.env.HOME, flush: async session => {
-        await sessions.flush(session)
-        const saved = await ctx.get('sessionPersistence').loadStored(session.id)
-        const expected = session.events.find(event => event.type === 'user/message' && event.data.id === id)
-        const physical = saved?.events.find(event => event.type === 'user/message' && event.data.id === id)
-        if (!physical || !isDeepStrictEqual(physical.data, expected?.data)) throw new Error('Native Matrix input is not durable')
-      },
+      workspace: process.env.HOME, flush: session => flushInput(session, id),
       sourceEventIds: JSON.parse(process.env.TEAMHARNESS_SESSION_SOURCE_EVENT_IDS || '[]'),
     }
     let receiptCheckpoint = Promise.resolve()
@@ -240,8 +245,20 @@ async function run(ctx, config, io) {
     const existingInput = agent.session.events.find(event => event.type === 'user/message' && event.data.id === id)
     if (existingInput && !identity) await checkpointInput(agent.session, existingInput, receipt)
     const steering = await openSteering(process.env.TEAMHARNESS_DSH_CONTROL_SOCKET, agent, {
-      message: request => userMessage(request.body, messageId(request.event_id, 1)),
-      flush: () => sessions.flush(agent.session),
+      message: request => userMessage(
+        `[Matrix ${request.event_id}]\nThis is a supplement to the current request. ` +
+        'Keep earlier requirements unless the user explicitly changes them and preserve completed work. ' +
+        `Address the original request and all applicable supplements in one final response.\n\n${request.body}`,
+        messageId(request.event_id, 1)),
+      flush: async request => {
+        const inputId = messageId(request.event_id, 1)
+        const physical = await flushInput(agent.session, inputId, true)
+        if (request.execution_control?.action === 'steer') {
+          await checkpointInput(agent.session, physical, {
+            ...receipt, id: inputId, eventId: request.event_id, sourceEventIds: [request.event_id], flush: async () => {},
+          })
+        }
+      },
       beforeSteer: async request => {
         if (!request.source_key) return
         const source = recoveryCall('matrix.native.get', { event_key: request.source_key }).input
