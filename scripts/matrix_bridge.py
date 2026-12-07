@@ -1431,12 +1431,8 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                                 "coordination-task:" + task["task_id"] + ":") for source in notifications))):
                         continue
                     start_room(room, run_task, tasks, entry, notifications)
-                for source in sources:
-                    if stop.is_set():
-                        break
-                    room = source["room_id"]
-                    if source["intent"] == "message" and room not in running:
-                        start_room(room, run_message, source)
+                start_managed_messages(sources, running, matrix,
+                    lambda source: start_room(source["room_id"], run_message, source), stop)
                 stop.wait(0.05)
             except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
                 trace_event("matrix.failed", error=str(error)[:1024])
@@ -1446,6 +1442,16 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         for thread in running.values():
             thread.join()
     return 0
+
+
+def start_managed_messages(sources, running, matrix, start, stop):
+    for source in sources:
+        if stop.is_set():
+            break
+        room = source['room_id']
+        if (source['intent'] == 'message' and room not in running
+                and matrix.message(source['source_key'])['recovery'] in ('resume', 'deliver')):
+            start(source)
 
 
 def deliver_exhausted_event(client, state, event, own, agents, max_attempts):

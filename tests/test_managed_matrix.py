@@ -97,6 +97,20 @@ class ManagedMatrixTest(unittest.TestCase):
         deliver.assert_called_once()
         self.sessions.load.assert_not_called()
 
+    def test_fenced_message_does_not_hold_the_room_after_restart(self):
+        old = {**self.native, "intent": "message", "source_key": "old"}
+        new = {**self.native, "intent": "message", "source_key": "new"}
+        later = {**self.native, "intent": "message", "source_key": "later"}
+        self.matrix.message.side_effect = [{"recovery": "verify"}, {"recovery": "resume"}]
+        running = {}
+
+        def start(source):
+            running[source["room_id"]] = source
+
+        bridge.start_managed_messages((old, new, later), running, self.matrix, start, threading.Event())
+        self.assertEqual(running, {"!dm": new})
+        self.assertEqual([call.args[0] for call in self.matrix.message.call_args_list], ["old", "new"])
+
     def test_missing_message_session_uses_shared_prompt_and_saves_before_matrix_send(self):
         native = self.enterContext(patch.object(bridge, "run_dsh", return_value="answer"))
         self.enterContext(patch.object(bridge, "sync_sessions"))
@@ -219,6 +233,7 @@ class ManagedMatrixTest(unittest.TestCase):
 
     def check_managed_pending(self, stored_intent, registration_failures=0):
         self.matrix.start.side_effect = [OSError("Controller unavailable")] * registration_failures + [None]
+        self.matrix.message.return_value = {"recovery": "resume"}
         runtime = self.workspace / "runtime.yaml"
         runtime.write_text("member:\n  matrixUserId: '@agent'\n  personalRoomId: '!dm'\n")
         stop, order = threading.Event(), []
