@@ -972,6 +972,9 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     group_stop = None
     direct_stop = False
     direct = poll_control is not None
+    direct_recovery = direct and matrix.load().get("group_control_recovery") is True
+    if direct_recovery:
+        matrix.group_run(source["event_id"], "start", room_id=source["room_id"], controllers=[source["sender"]])
     if direct:
         execution_status(client, source, "running")
     if not source.get("coordination_session") and not poll_control and find_spec("group_matrix"):
@@ -1041,6 +1044,11 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
                 group.settle(control, "rejected", "run_ended")
             group.close(group_status)
         if direct:
+            if direct_recovery:
+                try:
+                    matrix.group_run(source["event_id"], "end")
+                except (ValueError, OSError) as error:
+                    trace_event("matrix.control.close_failed", room_id=source["room_id"], error=type(error).__name__)
             execution_status(client, source, group_status)
     matrix.message_current(identity)
     sync_sessions(worker)
@@ -1281,6 +1289,10 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     continue
                 parsed = ("message", None, event)
             intent, task_id, event = parsed
+            if (snapshot.get("group_control_recovery") and intent == row["intent"] == "control"
+                    and event.get("execution_control", {}).get("action") == "steer"):
+                from group_matrix import GroupRun
+                GroupRun.recover_pending(matrix, snapshot["state"]["active_start"], row, direct=True)
             retained_coordination = (row["intent"] == "control" and intent == "message"
                 and "org.agentteams.coordination" in row["input"].get("content", {}))
             if retained_coordination:
