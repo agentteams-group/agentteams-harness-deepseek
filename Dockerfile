@@ -72,6 +72,7 @@ RUN mkdir -p /opt/agentteams/dsh-template /tmp/adapter-pack \
     && rm -rf /tmp/adapter-pack
 
 COPY scripts/deepseek-harness-worker-entrypoint.sh /opt/agentteams/scripts/deepseek-harness-worker-entrypoint.sh
+COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
 COPY scripts/agentteams-dsh /usr/local/bin/agentteams-dsh
 COPY scripts/bridge_state.py /opt/agentteams/scripts/bridge_state.py
 COPY scripts/matrix_channel.py /opt/agentteams/scripts/matrix_channel.py
