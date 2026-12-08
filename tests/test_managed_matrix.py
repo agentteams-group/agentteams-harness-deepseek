@@ -84,8 +84,8 @@ class ManagedMatrixTest(unittest.TestCase):
         bridge.managed_rooms(self.client, {"rooms": {"invite": {"!task": {"invite_state": {"events": [event]}}}}}, {}, "@agent", transport)
         self.client.request.assert_any_call("POST", "/_matrix/client/v3/join/%21task", {})
 
-    def recover(self):
-        return bridge.recover_message(self.client, self.matrix, self.sessions, self.native, "@agent", set(), "worker", self.workspace, 10, admit=lambda *_: True)
+    def recover(self, poll_control=None):
+        return bridge.recover_message(self.client, self.matrix, self.sessions, self.native, "@agent", set(), "worker", self.workspace, 10, admit=lambda *_: True, poll_control=poll_control)
 
     def test_saved_result_and_unknown_side_effect_do_not_start_dsh(self):
         native = self.enterContext(patch.object(bridge, "run_dsh"))
@@ -96,6 +96,20 @@ class ManagedMatrixTest(unittest.TestCase):
         native.assert_not_called()
         deliver.assert_called_once()
         self.sessions.load.assert_not_called()
+
+    def test_fenced_message_does_not_hold_the_room_after_restart(self):
+        old = {**self.native, "intent": "message", "source_key": "old"}
+        new = {**self.native, "intent": "message", "source_key": "new"}
+        later = {**self.native, "intent": "message", "source_key": "later"}
+        self.matrix.message.side_effect = [{"recovery": "verify"}, {"recovery": "resume"}]
+        running = {}
+
+        def start(source):
+            running[source["room_id"]] = source
+
+        bridge.start_managed_messages((old, new, later), running, self.matrix, start, threading.Event())
+        self.assertEqual(running, {"!dm": new})
+        self.assertEqual([call.args[0] for call in self.matrix.message.call_args_list], ["old", "new"])
 
     def test_missing_message_session_uses_shared_prompt_and_saves_before_matrix_send(self):
         native = self.enterContext(patch.object(bridge, "run_dsh", return_value="answer"))
@@ -128,13 +142,34 @@ class ManagedMatrixTest(unittest.TestCase):
             self.assertTrue(poll_control(apply))
             raise InterruptedError()
 
-        with patch("group_matrix.GroupRun.start", return_value=group), patch.object(bridge, "run_dsh", side_effect=run) as native:
+        with patch("group_matrix.GroupRun.start", return_value=group), patch.object(bridge, "sync_sessions"), \
+                patch.object(bridge, "run_dsh", side_effect=run) as native:
             self.recover()
         native.assert_called_once()
         apply.assert_called_once_with({**steer, "source_key": "supplement"})
         self.matrix.message_cancel.assert_called_once_with(self.identity)
         self.assertEqual([call.args[:2] for call in group.settle.call_args_list], [(steer, "accepted"), (stop, "stopped")])
         group.close.assert_called_once_with("stopped")
+
+    def test_managed_direct_stop_waits_for_its_native_turn(self):
+        self.matrix._message_owned.return_value = {"execution": {"state": "running"}}
+        stop = Mock(return_value=True)
+        steer = Mock()
+
+        def run(*args, poll_control, **kwargs):
+            self.assertTrue(poll_control(steer))
+            self.matrix.message_cancel.assert_not_called()
+            raise InterruptedError()
+
+        with patch.object(bridge, "run_dsh", side_effect=run), patch.object(bridge, "sync_sessions") as sync:
+            self.recover(stop)
+        stop.assert_called_once_with(self.identity, steer)
+        self.matrix.message_cancel.assert_called_once_with(self.identity)
+        self.matrix.message_save_reply.assert_not_called()
+        sync.assert_called_once_with("worker")
+        notices = [call.args[1]["com.agentteams.execution"] for call in self.client.send_content.call_args_list]
+        self.assertEqual([(notice["run_id"], notice["status"]) for notice in notices],
+                         [("$source", "running"), ("$source", "stopped")])
 
     def test_verified_task_controls_do_not_replay_room_or_raw_envelope(self):
         self.native.update(body="核对最终交付", kind="text",
@@ -198,6 +233,7 @@ class ManagedMatrixTest(unittest.TestCase):
 
     def check_managed_pending(self, stored_intent, registration_failures=0):
         self.matrix.start.side_effect = [OSError("Controller unavailable")] * registration_failures + [None]
+        self.matrix.message.return_value = {"recovery": "resume"}
         runtime = self.workspace / "runtime.yaml"
         runtime.write_text("member:\n  matrixUserId: '@agent'\n  personalRoomId: '!dm'\n")
         stop, order = threading.Event(), []

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch, Mock
 
@@ -37,9 +38,17 @@ class FailureLoggingTests(unittest.TestCase):
         for failure in ('human', 'ownership'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);launcher=root/'agentteams-dsh'
-                launcher.write_text('#!/bin/sh\necho $$ > native.pid\nsleep 5\nprintf should-not-complete\n')
+                launcher.write_text('#!/bin/sh\necho $$ > native.tmp\nmv native.tmp native.pid\nsleep 5\nprintf should-not-complete\n')
                 launcher.chmod(0o755)
-                poll=Mock(return_value=True) if failure=='human' else Mock(side_effect=RecoveryConflict('reassigned'))
+                def poll(_steer):
+                    deadline = time.monotonic() + 2
+                    while not (root / "native.pid").is_file():
+                        if time.monotonic() >= deadline:
+                            self.fail("Native process did not record its PID")
+                        time.sleep(0.01)
+                    if failure == 'ownership':
+                        raise RecoveryConflict('reassigned')
+                    return True
                 with patch.dict(os.environ, {'PATH':str(root)+os.pathsep+os.environ['PATH']}):
                     with self.assertRaises(InterruptedError if failure=='human' else RecoveryConflict):
                         matrix_bridge.run_dsh('task',root,None,poll_control=poll,

@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as temporary:
     Model.release = workspace / 'release-tool'
     server = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    os.environ.update(DSH_HOME=str(home), DEEPSEEK_API_KEY='local-test-only',
+    os.environ.update(HOME=str(root), DSH_HOME=str(home), DEEPSEEK_API_KEY='local-test-only',
         DEEPSEEK_BASE_URL=f'http://127.0.0.1:{server.server_port}',
         AGENTTEAMS_PLUGIN_DIR=str(plugin), TEAMHARNESS_RUNTIME_CONFIG=str(runtime),
         TEAMHARNESS_WORKSPACE=str(workspace), TEAMHARNESS_DSH_SKILL_ROOT=str(root / 'skills'),
@@ -97,13 +97,16 @@ with tempfile.TemporaryDirectory() as temporary:
         if action == 'steer' and state.is_completed('$supplement'):
             os.kill(int(Model.pidfile.read_text()), 0)
             assert not Model.marker.exists()
+            checkpoints = (root / '.agentteams/dsh-checkpoints').glob('*.json')
+            recorded = [receipt for path in checkpoints for receipt in json.loads(path.read_text())['receipts']]
+            assert {'room_id': '!dm:test', 'event_id': '$supplement'} in recorded
             Model.release.touch()
         return stopped
 
     try:
         try:
             result = run_dsh('ORIGINAL_TASK', workspace, 30, session_id='session-control', resume=False,
-                event_id='$original', attempt=1, poll_control=poll)
+                event_id='$original', attempt=1, poll_control=poll, room_id=active['room_id'])
             assert action == 'steer' and result == 'CONTINUED_OK', result
         except InterruptedError:
             assert action == 'stop'
@@ -122,6 +125,7 @@ with tempfile.TemporaryDirectory() as temporary:
         if action == 'steer':
             assert pending['status'] == 'completed'
             assert any('ORIGINAL_TASK' in json.dumps(r['messages']) and 'SUPPLEMENT_HANGZHOU' in json.dumps(r['messages']) for r in Model.requests)
+            assert any('one final response' in json.dumps(r['messages']) for r in Model.requests)
             print('PASS: native DSH steer preserved the process and tool, and the next inference received the supplement')
         else:
             assert pending['status'] == 'completed'
