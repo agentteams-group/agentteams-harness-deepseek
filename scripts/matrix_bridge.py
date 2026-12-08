@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 from pathlib import Path
@@ -1506,12 +1507,31 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
 
 
 def start_managed_messages(sources, running, matrix, start, stop):
+    from task_recovery import RecoveryConflict, RecoveryUnavailable
+
     for source in sources:
         if stop.is_set():
             break
-        room = source['room_id']
-        if (source['intent'] == 'message' and room not in running
-                and matrix.message(source['source_key'])['recovery'] in ('resume', 'deliver')):
+        room = source["room_id"]
+        if source["intent"] != "message" or room in running:
+            continue
+        key = source["source_key"]
+        try:
+            recovery = matrix.message(key)["recovery"]
+        except (RecoveryConflict, RecoveryUnavailable) as error:
+            cause = error.__cause__
+            if isinstance(cause, urllib.error.HTTPError):
+                transient = cause.code in {404, 409, 412} or 500 <= cause.code < 600
+            else:
+                transient = isinstance(error, RecoveryUnavailable) and isinstance(
+                    cause, (urllib.error.URLError, TimeoutError, ConnectionError, HTTPException))
+            if not transient:
+                raise
+            # No state change or fallback. The unavailable execution remains
+            # pending for another scan; healthy rooms may still prove eligibility.
+            trace_event("matrix.pending_input_deferred", source_key=key, reason="retained_execution_unavailable")
+            continue
+        if recovery in ("resume", "deliver"):
             start(source)
 
 

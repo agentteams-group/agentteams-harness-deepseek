@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(os.environ.get("AT_SOURCE", Path(__file__).resolve().parents[2])) / "shared/lib"))
@@ -132,6 +133,34 @@ class ManagedMatrixTest(unittest.TestCase):
         bridge.start_managed_messages((old, new, later), running, self.matrix, start, threading.Event())
         self.assertEqual(running, {"!dm": new})
         self.assertEqual([call.args[0] for call in self.matrix.message.call_args_list], ["old", "new"])
+
+    def test_unavailable_execution_lookup_does_not_hold_other_room(self):
+        old = {**self.native, "intent": "message", "source_key": "old"}
+        new = {**self.native, "intent": "message", "source_key": "new", "room_id": "!healthy:test"}
+        for status in (404, 409, 412, 503):
+            with self.subTest(status=status):
+                failed_read = RecoveryUnavailable("fixture execution read failed")
+                failed_read.__cause__ = HTTPError("http://fixture", status, "fixture", {}, None)
+                self.matrix.message.side_effect = [failed_read, {"recovery": "resume"}]
+                start = Mock()
+                with patch.object(bridge, "trace_event") as trace:
+                    bridge.start_managed_messages((old, new), {}, self.matrix, start, threading.Event())
+                start.assert_called_once_with(new)
+                trace.assert_called_once_with("matrix.pending_input_deferred",
+                    source_key="old", reason="retained_execution_unavailable")
+
+    def test_authorization_failure_from_execution_lookup_is_not_ignored(self):
+        old = {**self.native, "intent": "message", "source_key": "old"}
+        new = {**self.native, "intent": "message", "source_key": "new", "room_id": "!healthy:test"}
+        for status in (401, 403):
+            with self.subTest(status=status):
+                failure = RecoveryConflict("fixture authorization failed")
+                failure.__cause__ = HTTPError("http://fixture", status, "fixture", {}, None)
+                self.matrix.message.side_effect = [failure]
+                start = Mock()
+                with self.assertRaises(RecoveryConflict):
+                    bridge.start_managed_messages((old, new), {}, self.matrix, start, threading.Event())
+                start.assert_not_called()
 
     def test_missing_message_session_uses_shared_prompt_and_saves_before_matrix_send(self):
         native = self.enterContext(patch.object(bridge, "run_dsh", return_value="answer"))
