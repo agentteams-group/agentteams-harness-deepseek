@@ -1011,7 +1011,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
                                progress_run_id(identity), request=lambda *args: client.request(*args, timeout=5))
     waiting = []
     def new_prompt():
-        if task_control:
+        if task_control or source.get("_history_incomplete"):
             return task
         history = raw_room_history(client, matrix, own, source["room_id"], source["event_id"], admit)
         return task + ("\nEarlier Matrix messages:\n" + json.dumps(history, ensure_ascii=False) if history else "")
@@ -1300,50 +1300,58 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         **({"observe_live": observe_live} if prompt_inputs else {}))
     def pending_sources(snapshot):
         sources = []
+        from task_coordination import requires_room_history
+        from worker_matrix_history import history_blocking, history_incomplete
+
         for row in matrix.pending(snapshot):
             room = row["room_id"]
-            from task_coordination import requires_room_history
-            if (room not in joined or (snapshot["state"]["rooms"].get(room, {}).get("gaps")
-                    and requires_room_history(row, own))):
-                continue
-            if row["event_id"] in reconciled_controls:
-                continue
-            receiver.require_room(room)
-            parsed = managed_matrix_event(row, rooms, own, agents, transport)
-            if parsed is None:
-                # A submission can already be accepted after its silent result was staged.
-                # Resume delivery only for the exact stored result and Matrix notification.
-                cp = (row.get("execution") or {}).get("checkpoint") or {}
-                wire = row["input"].get("content", {}).get("org.agentteams.coordination") or {}
-                if row["intent"] != "message" or cp.get("delivery") != "pending" or not isinstance(wire, dict):
+            try:
+                if (room not in joined or (history_blocking(snapshot, room, row)
+                        and requires_room_history(row, own))):
                     continue
-                event = {"event_id": row["event_id"], "_task_protocol_meta": wire.get("channel_meta") or {}}
-                receipt = quiet_phase_receipt(event)
-                if not receipt or hashlib.sha256(receipt.encode()).hexdigest() != (cp.get("result") or {}).get("sha256"):
+                if row["event_id"] in reconciled_controls:
                     continue
-                parsed = ("message", None, event)
-            intent, task_id, event = parsed
-            retained_coordination = (row["intent"] == "control" and intent == "message"
-                and "org.agentteams.coordination" in row["input"].get("content", {}))
-            if retained_coordination:
-                packet = event["_task_protocol_meta"]["teamharness_coordination"]
-                if packet["kind"] in {"handoff", "task_submitted", "main_task_ready"}:
-                    # A retained control cannot acquire message execution. Let the controller
-                    # retire a settled phase or redeliver active work with a new native ID.
-                    result = recovery.request("POST", "coordination/events/" + packet["id"] + "/phase",
-                        {"action": "retry", "native_event_id": row["event_id"], "process_id": recovery.process})
-                    if result.get("settled") is True or result.get("retry_queued") is True:
-                        reconciled_controls.add(row["event_id"])
+                receiver.require_room(room)
+                parsed = managed_matrix_event(row, rooms, own, agents, transport)
+                if parsed is None:
+                    # A submission can already be accepted after its silent result was staged.
+                    # Resume delivery only for the exact stored result and Matrix notification.
+                    cp = (row.get("execution") or {}).get("checkpoint") or {}
+                    wire = row["input"].get("content", {}).get("org.agentteams.coordination") or {}
+                    if row["intent"] != "message" or cp.get("delivery") != "pending" or not isinstance(wire, dict):
+                        continue
+                    event = {"event_id": row["event_id"], "_task_protocol_meta": wire.get("channel_meta") or {}}
+                    receipt = quiet_phase_receipt(event)
+                    if not receipt or hashlib.sha256(receipt.encode()).hexdigest() != (cp.get("result") or {}).get("sha256"):
+                        continue
+                    parsed = ("message", None, event)
+                intent, task_id, event = parsed
+                retained_coordination = (row["intent"] == "control" and intent == "message"
+                    and "org.agentteams.coordination" in row["input"].get("content", {}))
+                if retained_coordination:
+                    packet = event["_task_protocol_meta"]["teamharness_coordination"]
+                    if packet["kind"] in {"handoff", "task_submitted", "main_task_ready"}:
+                        # A retained control cannot acquire message execution. Let the controller
+                        # retire a settled phase or redeliver active work with a new native ID.
+                        result = recovery.request("POST", "coordination/events/" + packet["id"] + "/phase",
+                            {"action": "retry", "native_event_id": row["event_id"], "process_id": recovery.process})
+                        if result.get("settled") is True or result.get("retry_queued") is True:
+                            reconciled_controls.add(row["event_id"])
+                        continue
+                if intent != row["intent"] and not retained_coordination:
                     continue
-            if intent != row["intent"] and not retained_coordination:
-                continue
-            if intent == "task_notification" and (not task_id or row.get("work", {}).get("task_id") != task_id):
-                continue
-            receipt = row.get("native_commit") or {}
-            start = receipt.get("start") or {}
-            sources.append({**event, "room_id": room, "event_id": row["event_id"], "sender": row["input"]["sender"],
-                "source_key": matrix_event_key(room, row["event_id"]), "kind": event.get("kind", "text"), "intent": intent,
-                "native_committed": start.get("process_id") == recovery.process})
+                if intent == "task_notification" and (not task_id or row.get("work", {}).get("task_id") != task_id):
+                    continue
+                receipt = row.get("native_commit") or {}
+                start = receipt.get("start") or {}
+                sources.append({**event, "room_id": room, "event_id": row["event_id"], "sender": row["input"]["sender"],
+                    "source_key": matrix_event_key(room, row["event_id"]), "kind": event.get("kind", "text"), "intent": intent,
+                    "_history_incomplete": history_incomplete(snapshot, room),
+                    "native_committed": start.get("process_id") == recovery.process})
+            except Exception as error:
+                # Keep the durable row pending; an authorization or history failure
+                # in one room must not suppress independent rooms.
+                trace_event("matrix.pending_input_deferred", room_id=room, error_type=type(error).__name__)
         return sources
 
     sources = ()
