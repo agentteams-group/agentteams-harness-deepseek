@@ -540,6 +540,23 @@ Node.js v24.22.1
 
 class RoomSessionContinuationTest(unittest.TestCase):
     @patch("matrix_bridge.subprocess.Popen")
+    def test_native_turns_use_separate_skill_directories(self, mocked_run):
+        mocked_run.return_value.pid = 99999999
+        mocked_run.return_value.returncode = 0
+        mocked_run.return_value.communicate.return_value = ("answer", "")
+        with patch.dict(os.environ, {"TEAMHARNESS_DSH_SKILL_ROOT": "/shared/dsh-skills"}, clear=True):
+            for room in ("one", "two"):
+                run_dsh("test", Path("/workspace"), 30, session_id=room, resume=False,
+                        event_id="$" + room, attempt=1)
+
+        environments = [launch.kwargs["env"] for launch in mocked_run.call_args_list]
+        roots = [Path(env["TEAMHARNESS_DSH_SKILL_ROOT"]) for env in environments]
+        self.assertNotEqual(roots[0], roots[1])
+        for env, root in zip(environments, roots):
+            self.assertEqual(root.parent, Path(env["TEAMHARNESS_DSH_CONTROL_SOCKET"]).parent)
+            self.assertFalse(root.parent.exists())
+
+    @patch("matrix_bridge.subprocess.Popen")
     def test_each_turn_uses_current_projected_model_and_gateway(self, mocked_run):
         mocked_run.return_value.pid = 99999999
         mocked_run.return_value.returncode = 0
