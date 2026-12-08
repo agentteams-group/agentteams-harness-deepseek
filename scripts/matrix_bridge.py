@@ -1289,10 +1289,6 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     continue
                 parsed = ("message", None, event)
             intent, task_id, event = parsed
-            if (snapshot.get("group_control_recovery") and intent == row["intent"] == "control"
-                    and event.get("execution_control", {}).get("action") == "steer"):
-                from group_matrix import GroupRun
-                GroupRun.recover_pending(matrix, snapshot["state"]["active_start"], row, direct=True)
             retained_coordination = (row["intent"] == "control" and intent == "message"
                 and "org.agentteams.coordination" in row["input"].get("content", {}))
             if retained_coordination:
@@ -1341,6 +1337,8 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             if event['room_id'] != task['room_id'] or event['intent'] != 'message':
                 continue
             row = matrix.input(event['source_key'])
+            if row.get('promoted_for'):
+                continue
             content = row['input']['content']
             source = {'room_id': row['room_id'], 'event_id': row['event_id'],
                 'sender': row['input']['sender'], 'body': content.get('body'),
