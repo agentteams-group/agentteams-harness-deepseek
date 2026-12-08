@@ -11,10 +11,32 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(os.environ.get("AT_SOURCE", Path(__file__).resolve().parents[2])) / "shared/lib"))
 import matrix_bridge as bridge
-from task_recovery import RecoveryConflict
+from task_recovery import RecoveryConflict, RecoveryUnavailable
 
 
 class ManagedMatrixTest(unittest.TestCase):
+    def test_group_steer_retries_durability_and_only_requeues_unapplied_inputs(self):
+        supplement = {"action": "steer", "key": "original"}
+        for responses, outcomes in [
+            ([RecoveryUnavailable("write failed"), True], [("accepted", "")]),
+            ([RecoveryUnavailable("write failed"), None], [("rejected", "run_ended")]),
+            ([None, None], [("rejected", "run_ending")]),
+        ]:
+            with self.subTest(outcomes=outcomes):
+                controls = bridge.TaskRoomControls(None, "!task:test", "@human:test", {})
+                controls.group = Mock()
+                controls.group.poll.side_effect = [[dict(supplement)], []]
+                steer = Mock(side_effect=responses)
+                for response in responses:
+                    if isinstance(response, RecoveryUnavailable):
+                        with self.assertRaises(RecoveryUnavailable):
+                            controls.poll(steer)
+                    else:
+                        self.assertFalse(controls.poll(steer))
+                controls.close("completed")
+                self.assertEqual(steer.call_count, 2)
+                self.assertEqual([call.args[1:] for call in controls.group.settle.call_args_list], outcomes)
+
     def test_flush_only_confirmed_handoffs_and_retry_after_storage_failure(self):
         folder = self.workspace / 'sessions/.task-handoffs'
         folder.mkdir(parents=True)
