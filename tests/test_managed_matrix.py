@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(os.environ.get("AT_SOURCE", Path(__file__).resolve().parents[2])) / "shared/lib"))
@@ -133,6 +134,34 @@ class ManagedMatrixTest(unittest.TestCase):
         self.assertEqual(running, {"!dm": new})
         self.assertEqual([call.args[0] for call in self.matrix.message.call_args_list], ["old", "new"])
 
+    def test_unavailable_execution_lookup_does_not_hold_other_room(self):
+        old = {**self.native, "intent": "message", "source_key": "old"}
+        new = {**self.native, "intent": "message", "source_key": "new", "room_id": "!healthy:test"}
+        for status in (404, 409, 412, 503):
+            with self.subTest(status=status):
+                failed_read = RecoveryUnavailable("fixture execution read failed")
+                failed_read.__cause__ = HTTPError("http://fixture", status, "fixture", {}, None)
+                self.matrix.message.side_effect = [failed_read, {"recovery": "resume"}]
+                start = Mock()
+                with patch.object(bridge, "trace_event") as trace:
+                    bridge.start_managed_messages((old, new), {}, self.matrix, start, threading.Event())
+                start.assert_called_once_with(new)
+                trace.assert_called_once_with("matrix.pending_input_deferred",
+                    source_key="old", reason="retained_execution_unavailable")
+
+    def test_authorization_failure_from_execution_lookup_is_not_ignored(self):
+        old = {**self.native, "intent": "message", "source_key": "old"}
+        new = {**self.native, "intent": "message", "source_key": "new", "room_id": "!healthy:test"}
+        for status in (401, 403):
+            with self.subTest(status=status):
+                failure = RecoveryConflict("fixture authorization failed")
+                failure.__cause__ = HTTPError("http://fixture", status, "fixture", {}, None)
+                self.matrix.message.side_effect = [failure]
+                start = Mock()
+                with self.assertRaises(RecoveryConflict):
+                    bridge.start_managed_messages((old, new), {}, self.matrix, start, threading.Event())
+                start.assert_not_called()
+
     def test_missing_message_session_uses_shared_prompt_and_saves_before_matrix_send(self):
         native = self.enterContext(patch.object(bridge, "run_dsh", return_value="answer"))
         self.enterContext(patch.object(bridge, "sync_sessions"))
@@ -149,6 +178,19 @@ class ManagedMatrixTest(unittest.TestCase):
         self.assertEqual(native.call_args.kwargs["source_key"], "key")
         self.assertEqual(native.call_args.kwargs["identity"], self.identity)
         self.assertEqual(timeline, [("save", self.identity, "answer"), ("send",)])
+        self.sessions.remember.assert_not_called()
+
+    def test_successful_reply_does_not_look_up_terminal_native_session(self):
+        self.enterContext(patch.object(bridge, "run_dsh", return_value="answer"))
+        self.enterContext(patch.object(bridge, "sync_sessions"))
+        self.enterContext(patch.object(bridge, "native_session_digest", return_value="a" * 64))
+        active = self.sessions.load.return_value
+        self.sessions.load.side_effect = [active, RecoveryConflict("work requires delivery or verification, or is terminal")]
+        delivered = {"execution": {"checkpoint": {"version": 4, "delivery": "delivered", "reply_event": "$reply"}}}
+        sender = self.enterContext(patch.object(bridge, "deliver_managed_message", return_value=delivered))
+        self.recover()
+        sender.assert_called_once()
+        self.sessions.load.assert_called_once()
         self.sessions.remember.assert_not_called()
 
     @unittest.skipUnless(find_spec("group_matrix"), "shared group control protocol unavailable")
@@ -243,6 +285,12 @@ class ManagedMatrixTest(unittest.TestCase):
     def test_managed_loop_consumes_shared_pending_with_no_new_native_timeline(self):
         self.check_managed_pending("message")
 
+    def test_managed_loop_skips_unavailable_retained_input_and_dispatches_healthy(self):
+        self.check_managed_pending("message", missing_retained_input=True)
+
+    def test_managed_loop_dispatches_after_incomplete_history(self):
+        self.check_managed_pending("message", boundary=True)
+
     def test_backfilled_coordination_control_uses_controller_redelivery(self):
         self.event["input"]["content"]["org.agentteams.coordination"] = {}
         packet = {"text": "Review submission", "session_id": "coordination-submission:id",
@@ -253,7 +301,7 @@ class ManagedMatrixTest(unittest.TestCase):
     def test_managed_registration_failure_keeps_loop_alive_for_retry(self):
         self.check_managed_pending("message", registration_failures=1)
 
-    def check_managed_pending(self, stored_intent, registration_failures=0):
+    def check_managed_pending(self, stored_intent, registration_failures=0, *, boundary=False, missing_retained_input=False):
         self.matrix.start.side_effect = [OSError("Controller unavailable")] * registration_failures + [None]
         self.matrix.message.return_value = {"recovery": "resume"}
         runtime = self.workspace / "runtime.yaml"
@@ -263,6 +311,17 @@ class ManagedMatrixTest(unittest.TestCase):
         rec.discover.side_effect = lambda: order.append("discover") or {"tasks":[]}
         self.client.request.return_value = {"joined_rooms": ["!dm", "!unwatched"]}
         self.matrix.pending.return_value = [{**self.event, "intent":stored_intent}]
+        retained_reads = []
+        if missing_retained_input:
+            from worker_matrix_state import WorkerMatrix
+            def load_retained(method, path):
+                retained_reads.append(path)
+                self.assertEqual(method, "GET")
+                if path.endswith("/missing-key"):
+                    raise RecoveryUnavailable("unreadable object fixture")
+                return {**self.event, "intent": stored_intent}
+            self.matrix.recovery.request.side_effect = load_retained
+            self.matrix.pending.side_effect = lambda snapshot, **kw: WorkerMatrix.pending(self.matrix, snapshot, **kw)
         def receiver(matrix, client, own, classify, observe, *, event_types):
             self.assertEqual(event_types, ("m.room.message", "org.agentteams.coordination"))
             def poll(_):
@@ -271,7 +330,9 @@ class ManagedMatrixTest(unittest.TestCase):
                 order.append("sync")
                 self.assertEqual(observe({"rooms": {}}), {"!dm", "!unwatched"})
                 self.assertEqual(classify("!unwatched", self.event["input"] | {"event_id": "$followup", "content": {"msgtype": "m.text", "body": "@agent status?", "m.mentions": {"user_ids": ["@agent"]}}}), ("message", None))
-                return {"state": {"rooms": {"!dm": {}}, "pending": ["key"]}}, {}
+                gap = {"gaps": ["g"], "backfill": {"g": {"from_token": "old", "boundary": True}}} if boundary else {}
+                keys = ["missing-key", "key"] if missing_retained_input else ["key"]
+                return {"state": {"rooms": {"!dm": gap}, "pending": keys}}, {}
             return Mock(poll=poll)
         def redeliver(method, route, body):
             self.assertEqual((method, route), ("POST", "coordination/events/" + "a" * 32 + "/phase"))
@@ -283,22 +344,36 @@ class ManagedMatrixTest(unittest.TestCase):
         def tasks(*args, on_scan, **kwargs):
             order.append("claim")
             on_scan()
+        def handle_message(_client, _matrix, _sessions, source, *_args, **_kwargs):
+            self.assertEqual(source["_history_incomplete"], boundary)
+            order.append("message")
+            stop.set()
+        traced_deferrals = []
+        def trace(event, **fields):
+            order.append(event)
+            if event == "matrix.pending_input_deferred":
+                traced_deferrals.append(fields)
         with patch.dict(os.environ, {"AGENTTEAMS_MATRIX_DOMAIN":"hs"}), patch("task_recovery.Recovery", return_value=rec), \
                 patch("task_coordination.controller_json", return_value={"taskId": "completed-task", "status": "completed"}), \
                 patch("worker_matrix_state.WorkerMatrix", return_value=self.matrix), patch("worker_matrix_raw.RawWorkerSync", side_effect=receiver), \
                 patch.object(bridge, "refresh_runtime_config"), patch.object(bridge.subprocess, "run"), \
                 patch("worker_handoff.recovery_scanned", side_effect=lambda: order.append("scanned")), \
-                patch.object(bridge, "trace_event", side_effect=lambda event, **_: order.append(event)), \
+                patch.object(bridge, "trace_event", side_effect=trace), \
                 patch.object(bridge, "recover_tasks", side_effect=tasks), patch.object(bridge, "direct_member", return_value=False), \
-                patch.object(bridge, "recover_message", side_effect=lambda *args, **kwargs: order.append("message") or stop.set()):
+                patch.object(bridge, "recover_message", side_effect=handle_message):
             bridge.run_managed_worker(self.client, "agent", runtime, self.workspace, 10, "@agent", stop)
         self.assertEqual(self.matrix.start.call_count, 1 + registration_failures)
         if stored_intent == "control":
             self.assertEqual(order, ["matrix.failed"] * registration_failures + ["discover", "sync", "redelivery", "scanned", "runtime.ready"])
         else:
-            self.assertEqual(order[:registration_failures + 4],
+            progression = [event for event in order if event != "matrix.pending_input_deferred"]
+            self.assertEqual(progression[:registration_failures + 4],
                              ["matrix.failed"] * registration_failures + ["discover", "sync", "scanned", "runtime.ready"])
             self.assertEqual(order.count("message"), 1)
+        if missing_retained_input:
+            self.assertIn({"source_key": "missing-key", "reason": "retained_input_unavailable"}, traced_deferrals)
+            self.assertTrue(all(set(details) == {"source_key", "reason"} for details in traced_deferrals))
+            self.assertEqual(retained_reads[:2], ["runtime/matrix/events/missing-key", "runtime/matrix/events/key"])
         self.assertFalse((self.workspace / "matrix-bridge-state.json").exists())
 
     def test_new_authorized_direct_room_is_joined_and_watched(self):
