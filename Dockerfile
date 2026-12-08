@@ -62,6 +62,8 @@ PY
 # rc.2 turns server-returned isError into an untyped exception, losing its terminal origin.
 COPY scripts/patch-native-mcp.py /opt/agentteams/scripts/patch-native-mcp.py
 RUN python3 /opt/agentteams/scripts/patch-native-mcp.py /opt/agentteams/dsh
+COPY scripts/patch-workspace-prompt.py /opt/agentteams/scripts/patch-workspace-prompt.py
+RUN python3 /opt/agentteams/scripts/patch-workspace-prompt.py /opt/agentteams/dsh
 
 COPY --from=teamharness . /opt/agentteams/plugins/teamharness/
 COPY plugins/teamharness/adapters/deepseek-harness/ /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/
@@ -77,6 +79,7 @@ COPY scripts/agentteams-dsh /usr/local/bin/agentteams-dsh
 COPY scripts/bridge_state.py /opt/agentteams/scripts/bridge_state.py
 COPY scripts/matrix_channel.py /opt/agentteams/scripts/matrix_channel.py
 COPY scripts/matrix_bridge.py /opt/agentteams/scripts/matrix_bridge.py
+COPY scripts/protected_dsh.py /opt/agentteams/scripts/protected_dsh.py
 COPY scripts/runtime_env.py /opt/agentteams/scripts/runtime_env.py
 
 RUN chmod +x /opt/agentteams/scripts/lib/mc-wrapper.sh \

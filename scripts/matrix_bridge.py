@@ -453,6 +453,7 @@ def run_dsh(
     source_event_ids: list[str] | None = None,
     identity: dict | None = None, source_key: str = "", attach_only: bool = False,
     protocol_meta: dict | None = None,
+    prompt_origin: str = "",
 ) -> str:
     environment = os.environ.copy()
     runtime_path = environment.get("TEAMHARNESS_RUNTIME_CONFIG")
@@ -496,6 +497,12 @@ def run_dsh(
             TEAMHARNESS_SOURCE_EVENT_ID=(source_event_ids or [""])[0], TEAMHARNESS_DSH_ATTACH_ONLY=str(attach_only).lower())
     trace_event("inference.begin", event_id=event_id, room_id=room_id, session_id=session_id, attempt=attempt, layer="agent_turn")
     try:
+        if environment.get("AGENTTEAMS_DSH_PROMPT_ORIGIN_SIGNER"):
+            from protected_dsh import protected_dsh
+            revoked = threading.Event()
+            with protected_dsh(environment, workspace, prompt_origin, revoked) as (command, uid):
+                return _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, event_id,
+                                    session_id, command=command, uid=uid, revoke_prompt_origin=revoked.set)
         return _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, event_id, session_id)
     except (OSError, subprocess.SubprocessError, RuntimeError, TimeoutError, InterruptedError) as error:
         # TimeoutExpired and CalledProcessError include the task in their command.
@@ -515,15 +522,20 @@ class NativeOutputLimit(RuntimeError):
     """The native model stopped at its output limit, without a final answer."""
 
 
-def _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, event_id, session_id):
+def _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, event_id, session_id, *,
+                 command=("agentteams-dsh",), uid=None, revoke_prompt_origin=None):
     from task_coordination import NotificationUnavailable
     from task_recovery import RecoveryUnavailable
 
     control_directory = tempfile.TemporaryDirectory(prefix="at-dsh-")
+    if uid is not None:
+        os.chown(control_directory.name, uid, 1000)
     control_path = str(Path(control_directory.name) / "control.sock")
     environment["TEAMHARNESS_DSH_CONTROL_SOCKET"] = control_path
 
     def steer(event):
+        if revoke_prompt_origin:
+            revoke_prompt_origin()
         try:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(15)
@@ -545,7 +557,7 @@ def _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, ev
             return None  # Native startup/cleanup boundary; retain the input.
 
     process = subprocess.Popen(
-        ["agentteams-dsh", task],
+        [*command, task],
         cwd=workspace,
         env=environment,
         text=True,
@@ -941,7 +953,8 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
     return matrix.message_delivered(identity, event)
 
 
-def recover_message(client, matrix, sessions, source, own, agents, worker, workspace, timeout, *, admit, poll_control=None):
+def recover_message(client, matrix, sessions, source, own, agents, worker, workspace, timeout, *, admit,
+                    poll_control=None, prompt_origin=""):
     from task_recovery import Recovery, RecoveryConflict
     from worker_matrix_raw import raw_room_history, require_unencrypted_room
 
@@ -1019,6 +1032,8 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         room_id=source["room_id"], sender=source["sender"], source_event_ids=[source["event_id"]],
         event_id=f"recovery:{key}:{identity['generation']}:{claim['checkpoint_digest']}", attempt=1, poll_control=stopped,
         protocol_meta=source.get("_task_protocol_meta") or {"otel_carrier": source.get("otel_carrier", {})})
+    if prompt_origin and not task_control:
+        kwargs["prompt_origin"] = prompt_origin
     group_status = "failed"
     try:
         try:
@@ -1250,6 +1265,15 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
     rooms, agents, transport = {}, set(), {}
     joined = set()
     reconciled_controls = set()
+    prompt_room = ""
+    prompt_inputs = None
+    if os.getenv("AGENTTEAMS_DSH_PROMPT_ORIGIN_SIGNER"):
+        from agentteams_prompt_origin import PromptInputs
+        prompt_inputs = PromptInputs()
+
+    def observe_live(since, payload):
+        if prompt_room:
+            prompt_inputs.observe(since, payload, prompt_room)
 
     def observe(payload):
         joined.clear()
@@ -1263,7 +1287,9 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         native = managed_matrix_event(source, rooms, own, agents, transport)
         return native[:2] if native else None
 
-    receiver = RawWorkerSync(matrix, client, own, classify, observe, event_types=("m.room.message", "org.agentteams.coordination"))
+    receiver = RawWorkerSync(matrix, client, own, classify, observe,
+        event_types=("m.room.message", "org.agentteams.coordination"),
+        **({"observe_live": observe_live} if prompt_inputs else {}))
     def pending_sources(snapshot):
         sources = []
         for row in matrix.pending(snapshot):
@@ -1369,9 +1395,13 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         direct = direct_member(client, source, own, rooms, agents)
         directory = workspace / ".rooms" / hashlib.sha256(source["room_id"].encode()).hexdigest()
         directory.mkdir(parents=True, exist_ok=True)
+        origin = prompt_inputs.take(source) if prompt_inputs and source["room_id"] == prompt_room else ""
+        if prompt_room:
+            trace_event("prompt.origin", event_id=source["event_id"], current_matrix_input=bool(origin))
         recover_message(client, matrix, sessions, source, own, agents, worker, directory, timeout,
             admit=lambda room, raw: classify(room, raw) == ("message", None),
-            poll_control=(lambda _, steer: direct_controls(source, steer)) if direct else None)
+            poll_control=(lambda _, steer: direct_controls(source, steer)) if direct else None,
+            **({"prompt_origin": origin} if origin else {}))
 
     def run_task(tasks, entry, notifications):
         recover_tasks(client, None, worker, workspace, timeout, own, admitted, recovery=recovery,
@@ -1404,6 +1434,8 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     flush_task_handoffs(worker, own)
                 refresh_runtime_config(worker, runtime_path)
                 record = yaml.safe_load(runtime_path.read_text())
+                prompt_room = ((record.get("team") or {}).get("teamRoomId") or ""
+                               if prompt_inputs and record["member"].get("role") == "team_leader" else "")
                 configured_own, configured_rooms = runtime_matrix_context(runtime_path, worker, required_env("AGENTTEAMS_MATRIX_DOMAIN"))
                 if configured_own != own:
                     raise RecoveryConflict("Matrix account changed during the current Worker start")

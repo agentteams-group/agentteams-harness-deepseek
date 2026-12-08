@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { parse } from 'yaml'
 
@@ -45,7 +46,19 @@ export function apply(ctx, config) {
   const member = runtimeConfig?.member ?? {}
   const role = requiredString(member.role, 'member.role')
   const normalizedRole = role.toLowerCase().replaceAll('_', '-').trim()
-  const configuredAgent = inlineAgentConfig(runtimeConfig)
+  // The bridge starts a native DSH process for each turn, including resume.
+  let configuredAgent = ''
+  if (runtimeConfig?.desired?.promptSource === 'workspace-v1') {
+    const workspacePrompt = execFileSync(process.env.TEAMHARNESS_PYTHON || 'python3',
+      ['/opt/agentteams/scripts/lib/agentteams_workspace_prompt.py', runtimeConfigPath],
+      { encoding: 'utf8', timeout: 12000, maxBuffer: 2 * 1024 * 1024 })
+    globalThis[Symbol.for('agentteams.workspace-prompt')] = workspacePrompt
+    // The native journal records this system section. Only the provider's
+    // outgoing request should contain the authoritative body.
+    configuredAgent = '[AgentTeams workspace prompt slot]'
+  } else {
+    configuredAgent = inlineAgentConfig(runtimeConfig)
+  }
 
   if (normalizedRole === 'manager') {
     const managerPrompt = readFileSync(join(pluginDir, 'prompts/manager/AGENTS.md'), 'utf8').trim()

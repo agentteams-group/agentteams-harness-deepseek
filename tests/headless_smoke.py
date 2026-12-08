@@ -21,6 +21,16 @@ class Model(BaseHTTPRequestHandler):
     tool_messages = []
     sent_tool = False
     fail_model = False
+    prompt_content = 'first-workspace-revision'
+    agent_requests = []
+
+    def do_GET(self):
+        assert self.path == '/api/v1/workers/dsh-worker-a/prompt', self.path
+        assert self.headers['Authorization'] == 'Bearer fixture-token'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({'content': type(self).prompt_content, 'etag': type(self).prompt_content or 'empty'}).encode())
 
     def do_POST(self):
         assert self.path == '/chat/completions', self.path
@@ -32,6 +42,7 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":{"message":"native model Unauthorized HTTP 401","type":"invalid_api_key"}}')
             return
         if request.get('tools'):
+            type(self).agent_requests.append(request['messages'])
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if any(type(self).expected_event in path.read_text() for path in type(self).checkpoints.glob('*.json')):
@@ -90,7 +101,9 @@ with tempfile.TemporaryDirectory() as temp:
     plugin = Path('/opt/agentteams/plugins/teamharness')
     runtime = root / 'runtime.yaml'
     fixture = (plugin / 'adapters/deepseek-harness/fixtures/runtime.yaml').read_text()
-    runtime.write_text(fixture.replace('role: worker', 'role: standalone'))
+    legacy = fixture.replace('role: worker', 'role: standalone').replace(
+        '  state: Running', '  state: Running\n  inlineConfig:\n    agents: stale-inline-revision')
+    runtime.write_text(legacy)
     workspace = root / 'workspace'
     workspace.mkdir()
     Model.output_file = workspace / 'smoke.txt'
@@ -105,12 +118,14 @@ with tempfile.TemporaryDirectory() as temp:
             'DSH_HOME': str(home),
             'DEEPSEEK_API_KEY': 'smoke-not-a-real-key',
             'DEEPSEEK_BASE_URL': f'http://127.0.0.1:{server.server_port}',
+            'AGENTTEAMS_CONTROLLER_URL': f'http://127.0.0.1:{server.server_port}',
+            'AGENTTEAMS_AUTH_TOKEN': 'fixture-token',
             'AGENTTEAMS_PLUGIN_DIR': str(plugin),
             'TEAMHARNESS_RUNTIME_CONFIG': str(runtime),
             'TEAMHARNESS_WORKSPACE': str(workspace),
             'TEAMHARNESS_DSH_SKILL_ROOT': str(root / 'skills'),
             'TEAMHARNESS_DSH_MODEL': 'deepseek-v4-flash',
-            'TEAMHARNESS_PYTHON': '/usr/bin/python3',
+            'TEAMHARNESS_PYTHON': os.environ['TEAMHARNESS_PYTHON'],
             'TEAMHARNESS_DSH_SESSION_ID': 'session-headless-smoke',
             'TEAMHARNESS_MATRIX_EVENT_ID': '$headless-smoke-first',
             'TEAMHARNESS_MATRIX_ROOM_ID': '!smoke:matrix',
@@ -122,11 +137,36 @@ with tempfile.TemporaryDirectory() as temp:
         assert missing.returncode == 75, missing.stderr
         assert Model.calls == 0
         assert not list(Model.checkpoints.glob('*.json'))
+        Model.sent_tool = True
+        Model.expected_event = '$headless-smoke-legacy'
+        old = subprocess.run(['agentteams-dsh', 'Reply HEADLESS_SMOKE_OK.'], cwd=workspace,
+            env={**env, 'TEAMHARNESS_MATRIX_EVENT_ID': Model.expected_event}, capture_output=True, text=True, timeout=45)
+        assert old.returncode == 0, old.stderr
+        assert any('stale-inline-revision' in json.dumps(messages) for messages in Model.agent_requests)
+        Model.sent_tool = False
+        Model.agent_requests.clear()
+        Model.expected_event = '$headless-smoke-first'
+        runtime.write_text(legacy.replace('  state: Running', '  state: Running\n  promptSource: workspace-v1'))
+        env['TEAMHARNESS_DSH_RESUME'] = 'true'
         result = subprocess.run(['agentteams-dsh', 'Read smoke.txt, then reply HEADLESS_SMOKE_OK.'], cwd=workspace, env=env, capture_output=True, text=True, timeout=45)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == 'HEADLESS_SMOKE_OK', result.stdout
         assert Model.saw_tool_result, Model.tool_messages
         assert Model.calls >= 1, Model.calls
+
+        def check_workspace_prompt(expected):
+            assert Model.agent_requests
+            for messages in Model.agent_requests:
+                system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+                if expected:
+                    assert system.count(expected) == 1, 'Expected exactly one current workspace prompt'
+                assert '[AgentTeams workspace prompt slot]' not in system
+                assert system.count('Worker Role — Standalone') == 1
+                assert 'stale-inline-revision' not in system
+                assert system.count('-workspace-revision') == int(bool(expected))
+            Model.agent_requests.clear()
+
+        check_workspace_prompt('first-workspace-revision')
         def records(result):
             return [json.loads(line.partition('] ')[2]) for line in result.stderr.splitlines()
                     if line.startswith('[agentteams-native-event] ')]
@@ -138,18 +178,33 @@ with tempfile.TemporaryDirectory() as temp:
         assert tool['fields']['status'] == 'completed', tool
         env.update({'TEAMHARNESS_DSH_RESUME': 'true', 'TEAMHARNESS_MATRIX_EVENT_ID': '$headless-smoke-second'})
         Model.expected_event = '$headless-smoke-second'
+        Model.prompt_content = 'second-workspace-revision'
         resumed = subprocess.run(['agentteams-dsh', 'Reply HEADLESS_SMOKE_OK again without tools.'], cwd=workspace, env=env, capture_output=True, text=True, timeout=45)
         assert resumed.returncode == 0, resumed.stderr
         assert resumed.stdout.strip() == 'HEADLESS_SMOKE_OK', resumed.stdout
+        check_workspace_prompt('second-workspace-revision')
+        sessions = list(root.rglob('session.jsonl*'))
+        assert sessions, 'Native DSH session was not written'
+        for path in sessions:
+            if path.name.endswith('.zstd'):
+                journal = subprocess.check_output(['node', '-e',
+                    'process.stdout.write(require("node:zlib").zstdDecompressSync(require("node:fs").readFileSync(process.argv[1])))',
+                    str(path)])
+            else:
+                journal = path.read_bytes()
+            assert b'-workspace-revision' not in journal, 'Native session persisted the workspace prompt'
+        assert '-workspace-revision' not in result.stderr + resumed.stderr
         Model.sent_tool = False
         Model.output_file = workspace / 'missing-file.txt'
         Model.expected_event = '$headless-smoke-tool-failure'
+        Model.prompt_content = ''
         env['TEAMHARNESS_MATRIX_EVENT_ID'] = Model.expected_event
         failed_tool = subprocess.run(['agentteams-dsh', 'Read missing-file.txt.'], cwd=workspace, env=env, capture_output=True, text=True, timeout=45)
         assert failed_tool.returncode == 0, failed_tool.stderr
         failure = next(record for record in records(failed_tool) if record['event'] == 'tool.end')
         assert failure['fields']['status'] == 'failed', failure
         assert failure['fields']['error'], failure
+        check_workspace_prompt('')
         Model.fail_model = True
         Model.expected_event = '$headless-smoke-model-failure'
         env['TEAMHARNESS_MATRIX_EVENT_ID'] = Model.expected_event
