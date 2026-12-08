@@ -180,6 +180,19 @@ class ManagedMatrixTest(unittest.TestCase):
         self.assertEqual(timeline, [("save", self.identity, "answer"), ("send",)])
         self.sessions.remember.assert_not_called()
 
+    def test_successful_reply_does_not_look_up_terminal_native_session(self):
+        self.enterContext(patch.object(bridge, "run_dsh", return_value="answer"))
+        self.enterContext(patch.object(bridge, "sync_sessions"))
+        self.enterContext(patch.object(bridge, "native_session_digest", return_value="a" * 64))
+        active = self.sessions.load.return_value
+        self.sessions.load.side_effect = [active, RecoveryConflict("work requires delivery or verification, or is terminal")]
+        delivered = {"execution": {"checkpoint": {"version": 4, "delivery": "delivered", "reply_event": "$reply"}}}
+        sender = self.enterContext(patch.object(bridge, "deliver_managed_message", return_value=delivered))
+        self.recover()
+        sender.assert_called_once()
+        self.sessions.load.assert_called_once()
+        self.sessions.remember.assert_not_called()
+
     @unittest.skipUnless(find_spec("group_matrix"), "shared group control protocol unavailable")
     def test_group_steer_and_stop_use_the_same_dsh_process(self):
         group = Mock()

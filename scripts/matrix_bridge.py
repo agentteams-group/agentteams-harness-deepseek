@@ -971,7 +971,7 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
 
 def recover_message(client, matrix, sessions, source, own, agents, worker, workspace, timeout, *, admit,
                     poll_control=None, prompt_origin=""):
-    from task_recovery import Recovery, RecoveryConflict
+    from task_recovery import RecoveryConflict
     from worker_matrix_raw import raw_room_history, require_unencrypted_room
 
     key = source["source_key"]
@@ -1122,12 +1122,10 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             saved = matrix.message_finish_tools(identity, operation, receipts, deliver_result=True)
     else:
         saved = matrix.message_save_reply(identity, text)
-    delivered = deliver_managed_message(client, matrix, saved, source, own, agents)
-    digest = native_session_digest(ref)
-    if digest:
-        view = sessions.load(work)
-        if view["checkpoint_digest"] == Recovery.digest(delivered["execution"]["checkpoint"]):
-            sessions.remember(work, view, identity, ref, digest, int(time.time()) + 86400)
+    # Completed ordinary messages cannot own a recoverable Worker session.
+    # The Controller rejects terminal session lookups; do not turn a
+    # durably delivered reply into an apparent interruption.
+    deliver_managed_message(client, matrix, saved, source, own, agents)
 
 
 def direct_member(client, event, own_user_id, room_types, agent_user_ids):
