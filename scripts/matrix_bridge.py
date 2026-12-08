@@ -1303,7 +1303,10 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         from task_coordination import requires_room_history
         from worker_matrix_history import history_blocking, history_incomplete
 
-        for row in matrix.pending(snapshot):
+        def pending_unavailable(source_key, _error):
+            trace_event("matrix.pending_input_deferred", source_key=source_key, reason="retained_input_unavailable")
+
+        for row in matrix.pending(snapshot, on_unavailable=pending_unavailable):
             room = row["room_id"]
             try:
                 if (room not in joined or (history_blocking(snapshot, room, row)

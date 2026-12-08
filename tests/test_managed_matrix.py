@@ -243,6 +243,9 @@ class ManagedMatrixTest(unittest.TestCase):
     def test_managed_loop_consumes_shared_pending_with_no_new_native_timeline(self):
         self.check_managed_pending("message")
 
+    def test_managed_loop_skips_unavailable_retained_input_and_dispatches_healthy(self):
+        self.check_managed_pending("message", missing_retained_input=True)
+
     def test_managed_loop_dispatches_after_incomplete_history(self):
         self.check_managed_pending("message", boundary=True)
 
@@ -256,7 +259,7 @@ class ManagedMatrixTest(unittest.TestCase):
     def test_managed_registration_failure_keeps_loop_alive_for_retry(self):
         self.check_managed_pending("message", registration_failures=1)
 
-    def check_managed_pending(self, stored_intent, registration_failures=0, *, boundary=False):
+    def check_managed_pending(self, stored_intent, registration_failures=0, *, boundary=False, missing_retained_input=False):
         self.matrix.start.side_effect = [OSError("Controller unavailable")] * registration_failures + [None]
         self.matrix.message.return_value = {"recovery": "resume"}
         runtime = self.workspace / "runtime.yaml"
@@ -266,6 +269,17 @@ class ManagedMatrixTest(unittest.TestCase):
         rec.discover.side_effect = lambda: order.append("discover") or {"tasks":[]}
         self.client.request.return_value = {"joined_rooms": ["!dm", "!unwatched"]}
         self.matrix.pending.return_value = [{**self.event, "intent":stored_intent}]
+        retained_reads = []
+        if missing_retained_input:
+            from worker_matrix_state import WorkerMatrix
+            def load_retained(method, path):
+                retained_reads.append(path)
+                self.assertEqual(method, "GET")
+                if path.endswith("/missing-key"):
+                    raise RecoveryUnavailable("unreadable object fixture")
+                return {**self.event, "intent": stored_intent}
+            self.matrix.recovery.request.side_effect = load_retained
+            self.matrix.pending.side_effect = lambda snapshot, **kw: WorkerMatrix.pending(self.matrix, snapshot, **kw)
         def receiver(matrix, client, own, classify, observe, *, event_types):
             self.assertEqual(event_types, ("m.room.message", "org.agentteams.coordination"))
             def poll(_):
@@ -275,7 +289,8 @@ class ManagedMatrixTest(unittest.TestCase):
                 self.assertEqual(observe({"rooms": {}}), {"!dm", "!unwatched"})
                 self.assertEqual(classify("!unwatched", self.event["input"] | {"event_id": "$followup", "content": {"msgtype": "m.text", "body": "@agent status?", "m.mentions": {"user_ids": ["@agent"]}}}), ("message", None))
                 gap = {"gaps": ["g"], "backfill": {"g": {"from_token": "old", "boundary": True}}} if boundary else {}
-                return {"state": {"rooms": {"!dm": gap}, "pending": ["key"]}}, {}
+                keys = ["missing-key", "key"] if missing_retained_input else ["key"]
+                return {"state": {"rooms": {"!dm": gap}, "pending": keys}}, {}
             return Mock(poll=poll)
         def redeliver(method, route, body):
             self.assertEqual((method, route), ("POST", "coordination/events/" + "a" * 32 + "/phase"))
@@ -291,12 +306,17 @@ class ManagedMatrixTest(unittest.TestCase):
             self.assertEqual(source["_history_incomplete"], boundary)
             order.append("message")
             stop.set()
+        traced_deferrals = []
+        def trace(event, **fields):
+            order.append(event)
+            if event == "matrix.pending_input_deferred":
+                traced_deferrals.append(fields)
         with patch.dict(os.environ, {"AGENTTEAMS_MATRIX_DOMAIN":"hs"}), patch("task_recovery.Recovery", return_value=rec), \
                 patch("task_coordination.controller_json", return_value={"taskId": "completed-task", "status": "completed"}), \
                 patch("worker_matrix_state.WorkerMatrix", return_value=self.matrix), patch("worker_matrix_raw.RawWorkerSync", side_effect=receiver), \
                 patch.object(bridge, "refresh_runtime_config"), patch.object(bridge.subprocess, "run"), \
                 patch("worker_handoff.recovery_scanned", side_effect=lambda: order.append("scanned")), \
-                patch.object(bridge, "trace_event", side_effect=lambda event, **_: order.append(event)), \
+                patch.object(bridge, "trace_event", side_effect=trace), \
                 patch.object(bridge, "recover_tasks", side_effect=tasks), patch.object(bridge, "direct_member", return_value=False), \
                 patch.object(bridge, "recover_message", side_effect=handle_message):
             bridge.run_managed_worker(self.client, "agent", runtime, self.workspace, 10, "@agent", stop)
@@ -304,9 +324,14 @@ class ManagedMatrixTest(unittest.TestCase):
         if stored_intent == "control":
             self.assertEqual(order, ["matrix.failed"] * registration_failures + ["discover", "sync", "redelivery", "scanned", "runtime.ready"])
         else:
-            self.assertEqual(order[:registration_failures + 4],
+            progression = [event for event in order if event != "matrix.pending_input_deferred"]
+            self.assertEqual(progression[:registration_failures + 4],
                              ["matrix.failed"] * registration_failures + ["discover", "sync", "scanned", "runtime.ready"])
             self.assertEqual(order.count("message"), 1)
+        if missing_retained_input:
+            self.assertIn({"source_key": "missing-key", "reason": "retained_input_unavailable"}, traced_deferrals)
+            self.assertTrue(all(set(details) == {"source_key", "reason"} for details in traced_deferrals))
+            self.assertEqual(retained_reads[:2], ["runtime/matrix/events/missing-key", "runtime/matrix/events/key"])
         self.assertFalse((self.workspace / "matrix-bridge-state.json").exists())
 
     def test_new_authorized_direct_room_is_joined_and_watched(self):
