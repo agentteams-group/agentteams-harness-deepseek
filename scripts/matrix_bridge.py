@@ -531,6 +531,8 @@ def _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, ev
     control_directory = tempfile.TemporaryDirectory(prefix="at-dsh-")
     if uid is not None:
         os.chown(control_directory.name, uid, 1000)
+    else:
+        environment["TEAMHARNESS_DSH_SKILL_ROOT"] = str(Path(control_directory.name) / "skills")
     control_path = str(Path(control_directory.name) / "control.sock")
     environment["TEAMHARNESS_DSH_CONTROL_SOCKET"] = control_path
 
