@@ -16,6 +16,8 @@ FROM node:24-bookworm-slim
 
 ARG DSH_VERSION=0.1.1-rc.2
 ARG NODE_MIN_VERSION=24.22.1
+ARG PNPM_STORE_DIR=/opt/agentteams/pnpm-store
+ARG PNPM_MINIMUM_RELEASE_AGE=0
 # Reject a stale/floating Node or a non-24 major, and enforce the 2026-10-21 floor.
 # The base tag is floating; use docker build --pull to refresh it.
 RUN node -e 'const requiredMajor=24; const [a,b,c]=process.versions.node.split(".").map(Number); const [x,y,z]=process.argv[1].split(".").map(Number); if (a!==requiredMajor || a<x || (a===x&&b<y) || (a===x&&b===y&&c<z)) { console.error(`Node ${process.versions.node} is not Node ${requiredMajor}.x >= ${process.argv[1]}`); process.exit(1) }' "${NODE_MIN_VERSION}"
@@ -67,7 +69,14 @@ RUN python3 /opt/agentteams/scripts/patch-workspace-prompt.py /opt/agentteams/ds
 
 COPY --from=teamharness . /opt/agentteams/plugins/teamharness/
 COPY plugins/teamharness/adapters/deepseek-harness/ /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/
-RUN mkdir -p /opt/agentteams/dsh-template /tmp/adapter-pack \
+# Pin the pnpm store outside $HOME: the image builds the profile as root, while
+# the worker runs with HOME=/root/agentteams-fs/agents/<worker>; pnpm refuses a
+# store recorded under a different HOME (ERR_PNPM_UNEXPECTED_STORE). The
+# profile pnpm-workspace.yaml is the effective config source and is copied to
+# workers by the entrypoint; minimumReleaseAge is pinned because the worker
+# network namespace has no registry route and pnpm 11 defaults it to 1440m.
+RUN mkdir -p /opt/agentteams/dsh-template/profiles/headless "$PNPM_STORE_DIR" /tmp/adapter-pack \
+    && printf 'packages:\n  - "."\nnodeLinker: hoisted\nautoInstallPeers: false\nstoreDir: %s\nminimumReleaseAge: %s\n' "$PNPM_STORE_DIR" "$PNPM_MINIMUM_RELEASE_AGE" > /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
     && DSH_HOME=/opt/agentteams/dsh-template pnpm --dir /opt/agentteams/plugins/teamharness/adapters/deepseek-harness pack --pack-destination /tmp/adapter-pack \
     && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add /tmp/adapter-pack/*.tgz \
     && cmp /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/managed-native.js /opt/agentteams/dsh-template/profiles/headless/node_modules/agentteams-teamharness-dsh/managed-native.js \
