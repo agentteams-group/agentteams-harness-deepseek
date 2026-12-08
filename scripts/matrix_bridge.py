@@ -673,6 +673,30 @@ def report_task_stop(identity):
             and result["task"].get("resultStatus") == "BLOCKED")
 
 
+def poll_group_steers(group, pending, steer):
+    while pending:
+        control = pending[0]
+        if control["action"] == "stop":
+            return pending.pop(0)
+        try:
+            accepted = steer({**control, "source_key": control["key"]})
+        except Exception:
+            # The native turn may have received the input before its receipt failed.
+            control["outcome_unknown"] = True
+            raise
+        if accepted is None:
+            break
+        pending.pop(0)
+        if accepted:
+            group.settle(control, "accepted", "")
+        else:
+            reject_group_steer(group, control)
+
+
+def reject_group_steer(group, control):
+    group.settle(control, "rejected", "run_ended" if control.get("outcome_unknown") else "run_ending")
+
+
 class TaskRoomControls:
     def __init__(self, client, room, sender, identity):
         self.client, self.room, self.sender, self.identity = client, room, sender, identity
@@ -689,22 +713,13 @@ class TaskRoomControls:
         if not self.group:
             return False
         self.pending.extend(self.group.poll())
-        while self.pending:
-            control = self.pending[0]
-            if control["action"] == "stop":
-                self.stop = self.pending.pop(0)
-                return True
-            accepted = steer({**control, "source_key": control["key"]})
-            if accepted is None:
-                break
-            self.pending.pop(0)
-            self.group.settle(control, "accepted" if accepted else "rejected", "" if accepted else "run_ended")
-        return False
+        self.stop = poll_group_steers(self.group, self.pending, steer)
+        return self.stop is not None
 
     def close(self, status):
         if self.group:
             for control in self.pending:
-                self.group.settle(control, "rejected", "run_ended")
+                reject_group_steer(self.group, control)
             self.group.close(status)
 
 
@@ -1003,16 +1018,9 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             return True
         if group:
             waiting.extend(group.poll())
-            while waiting:
-                control = waiting[0]
-                if control["action"] == "stop":
-                    group_stop = waiting.pop(0)
-                    return True
-                result = steer({**control, "source_key": control["key"]})
-                if result is None:
-                    break
-                waiting.pop(0)
-                group.settle(control, "accepted" if result else "rejected", "" if result else "run_ended")
+            group_stop = poll_group_steers(group, waiting, steer)
+            if group_stop is not None:
+                return True
         return False
     before = snapshot_outbox(workspace)
     kwargs = dict(session_id=ref, resume=reuse, identity=identity, source_key=key,
@@ -1041,7 +1049,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     finally:
         if group:
             for control in waiting:
-                group.settle(control, "rejected", "run_ended")
+                reject_group_steer(group, control)
             group.close(group_status)
         if direct:
             if direct_recovery:
