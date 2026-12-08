@@ -250,9 +250,12 @@ async function run(ctx, config, io) {
         'Keep earlier requirements unless the user explicitly changes them and preserve completed work. ' +
         `Address the original request and all applicable supplements in one final response.\n\n${request.body}`,
         messageId(request.event_id, 1)),
-      flush: async request => {
+      flush: async (request, prepared) => {
         const inputId = messageId(request.event_id, 1)
         const physical = await flushInput(agent.session, inputId, true)
+        if (prepared) {
+          await commitMatrixSource(agent.session, prepared.row, ctx.get('sessionPersistence'), request.source_key, prepared.source)
+        }
         if (request.execution_control?.action === 'steer') {
           await checkpointInput(agent.session, physical, {
             ...receipt, id: inputId, eventId: request.event_id, sourceEventIds: [request.event_id], flush: async () => {},
@@ -275,6 +278,7 @@ async function run(ctx, config, io) {
         }
         const row = agent.session.events.find(event => event.type === 'user/message' && event.data.id === native.id)
         await sessions.flush(agent.session)
+        if (groupControl) return { row, source }
         await commitMatrixSource(agent.session, row, ctx.get('sessionPersistence'), request.source_key, source)
       },
     })

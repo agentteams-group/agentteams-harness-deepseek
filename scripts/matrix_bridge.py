@@ -690,21 +690,21 @@ class TaskRoomControls:
             return False
         self.pending.extend(self.group.poll())
         while self.pending:
-            control = self.pending[0]
+            control = self.pending.pop(0)
             if control["action"] == "stop":
-                self.stop = self.pending.pop(0)
+                self.stop = control
                 return True
             accepted = steer({**control, "source_key": control["key"]})
             if accepted is None:
+                self.pending.insert(0, control)
                 break
-            self.pending.pop(0)
-            self.group.settle(control, "accepted" if accepted else "rejected", "" if accepted else "run_ended")
+            self.group.settle(control, "accepted" if accepted else "rejected", "" if accepted else "run_ending")
         return False
 
     def close(self, status):
         if self.group:
             for control in self.pending:
-                self.group.settle(control, "rejected", "run_ended")
+                self.group.settle(control, "rejected", "run_ending")
             self.group.close(status)
 
 
@@ -1004,15 +1004,15 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         if group:
             waiting.extend(group.poll())
             while waiting:
-                control = waiting[0]
+                control = waiting.pop(0)
                 if control["action"] == "stop":
-                    group_stop = waiting.pop(0)
+                    group_stop = control
                     return True
                 result = steer({**control, "source_key": control["key"]})
                 if result is None:
+                    waiting.insert(0, control)
                     break
-                waiting.pop(0)
-                group.settle(control, "accepted" if result else "rejected", "" if result else "run_ended")
+                group.settle(control, "accepted" if result else "rejected", "" if result else "run_ending")
         return False
     before = snapshot_outbox(workspace)
     kwargs = dict(session_id=ref, resume=reuse, identity=identity, source_key=key,
@@ -1041,7 +1041,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     finally:
         if group:
             for control in waiting:
-                group.settle(control, "rejected", "run_ended")
+                group.settle(control, "rejected", "run_ending")
             group.close(group_status)
         if direct:
             if direct_recovery:

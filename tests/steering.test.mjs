@@ -13,16 +13,20 @@ test('native steering is ordered, persisted and deduplicated without cancellatio
   let flushed = 0
   let failFlush = false
   const persistedSources = []
+  const committedSources = []
   const agent = { status: 'running', steer: message => received.push(message) }
   const server = await openSteering(path, agent, {
     message: request => ({ id: request.event_id, text: request.body }),
-    flush: async () => {
+    flush: async (request, source) => {
       if (failFlush) throw new Error('session flush failed')
+      assert.equal(source, request.event_id)
+      committedSources.push(source)
       flushed++
     },
     beforeSteer: async request => {
       persistedSources.push(request.event_id)
       if (request.event_id === '$race') agent.status = 'idle'
+      return request.event_id
     },
   })
   const send = request => new Promise((resolve, reject) => {
@@ -44,6 +48,7 @@ test('native steering is ordered, persisted and deduplicated without cancellatio
     assert.deepEqual(await send({ event_id: '$race', body: 'persisted before native completion' }), { accepted: false })
     assert.equal(flushed, 2)
     assert.deepEqual(persistedSources, ['$one', '$two', '$race'])
+    assert.deepEqual(committedSources, ['$one', '$two'])
     agent.status = 'idle'
     assert.deepEqual(await send({ event_id: '$late', body: 'late' }), { accepted: false })
     assert.equal(received.length, 2)
@@ -54,6 +59,7 @@ test('native steering is ordered, persisted and deduplicated without cancellatio
     failFlush = false
     assert.deepEqual(await send({ event_id: '$retry', body: 'same text' }), { accepted: true })
     assert.equal(received.filter(input => input.id === '$retry').length, 1)
+    assert.deepEqual(committedSources, ['$one', '$two', '$retry'])
   } finally {
     await server.close()
     await rm(directory, { recursive: true })

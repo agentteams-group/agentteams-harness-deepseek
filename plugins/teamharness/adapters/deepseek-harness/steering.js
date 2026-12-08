@@ -25,14 +25,14 @@ export async function openSteering(path, agent, { message, flush, beforeSteer = 
           if (entry.committed) return { accepted: true }
         } else {
           if (agent.status === 'idle') return { accepted: false }
-          await beforeSteer(request)
+          const source = await beforeSteer(request)
           if (agent.status === 'idle') return { accepted: false }
           agent.steer(message(request))
-          entry = { body: request.body, committed: false }
+          entry = { body: request.body, committed: false, source }
           inputs.set(request.event_id, entry)
         }
         try {
-          await flush(request)
+          await flush(request, entry.source)
         } catch (error) {
           return { retry: true, error: String(error) }
         }
