@@ -322,7 +322,7 @@ class ManagedMatrixTest(unittest.TestCase):
                 return {**self.event, "intent": stored_intent}
             self.matrix.recovery.request.side_effect = load_retained
             self.matrix.pending.side_effect = lambda snapshot, **kw: WorkerMatrix.pending(self.matrix, snapshot, **kw)
-        def receiver(matrix, client, own, classify, observe, *, event_types):
+        def receiver(matrix, client, own, classify, observe, *, event_types, leader_intake):
             self.assertEqual(event_types, ("m.room.message", "org.agentteams.coordination"))
             def poll(_):
                 if "sync" in order:
