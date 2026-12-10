@@ -459,6 +459,7 @@ def run_dsh(
     identity: dict | None = None, source_key: str = "", attach_only: bool = False,
     protocol_meta: dict | None = None,
     prompt_origin: str = "",
+    leader_intake: bool = False,
 ) -> str:
     environment = os.environ.copy()
     runtime_path = environment.get("TEAMHARNESS_RUNTIME_CONFIG")
@@ -500,6 +501,8 @@ def run_dsh(
     if identity:
         environment.update(TEAMHARNESS_EXECUTION_IDENTITY=json.dumps(identity), TEAMHARNESS_MATRIX_SOURCE_KEY=source_key,
             TEAMHARNESS_SOURCE_EVENT_ID=(source_event_ids or [""])[0], TEAMHARNESS_DSH_ATTACH_ONLY=str(attach_only).lower())
+    if leader_intake:
+        environment["TEAMHARNESS_LEADER_REPLY"] = json.dumps([room_id, native_event])
     trace_event("inference.begin", event_id=event_id, room_id=room_id, session_id=session_id, attempt=attempt, layer="agent_turn")
     try:
         if environment.get("AGENTTEAMS_DSH_PROMPT_ORIGIN_SIGNER"):
@@ -913,6 +916,10 @@ def managed_matrix_event(source, room_types, own, agents, transport):
     allow = (transport.get("dm") or {}).get("allowFrom", []) if personal else transport.get("groupAllowFrom", [])
     if policy == "disabled" or (policy and policy != "open" and sender not in allow and "*" not in allow):
         return None
+    from leader_room_input import is_leader_intake
+    if is_leader_intake(source):
+        return "message", None, {"body": content["body"], "_leader_intake": True,
+                                 "otel_carrier": content.get("com.agentteams.trace", {})}
     event = {**raw, "event_id": source["event_id"]}
     batch = {"rooms": {"join": {room: {"timeline": {"events": [event]}}}}}
     parsed = matrix_events(batch, room_types, own, agents)
@@ -947,6 +954,10 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
     from worker_matrix_raw import publish_raw_saved
 
     identity, text = claim["identity"], claim["saved_result"]
+    if source.get("_leader_intake"):
+        from leader_room_input import quiet_leader_result
+        if quiet_leader_result(text):
+            return matrix.message_complete(identity)
     if text == quiet_phase_receipt(source):
         if not phase_settled(source, matrix, identity):
             from task_recovery import RecoveryConflict
@@ -997,6 +1008,10 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     control = source.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
     task_control = control.get("kind") in {"handoff", "task_submitted", "main_task_ready"}
     task = source["body"] if task_control else claim["resume_text"]
+    leader_intake = source.get("_leader_intake", False)
+    if leader_intake:
+        from leader_room_input import triage_prompt
+        task = triage_prompt(source["room_id"], source["event_id"], task)
     checkpoint = claim["execution"].get("checkpoint")
     if task_control and checkpoint:
         task += "\nResume from the saved execution checkpoint without repeating completed operations:\n" + json.dumps(checkpoint, ensure_ascii=False)
@@ -1012,7 +1027,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         matrix.group_run(source["event_id"], "start", room_id=source["room_id"], controllers=[source["sender"]])
     if direct:
         execution_status(client, source, "running")
-    if not source.get("coordination_session") and not poll_control and find_spec("group_matrix"):
+    if not leader_intake and not source.get("coordination_session") and not poll_control and find_spec("group_matrix"):
         from group_matrix import GroupRun
         group = GroupRun.start("deepseek-harness", source["room_id"], source["sender"],
                                progress_run_id(identity), request=lambda *args: client.request(*args, timeout=5))
@@ -1047,6 +1062,8 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         room_id=source["room_id"], sender=source["sender"], source_event_ids=[source["event_id"]],
         event_id=f"recovery:{key}:{identity['generation']}:{claim['checkpoint_digest']}", attempt=1, poll_control=stopped,
         protocol_meta=source.get("_task_protocol_meta") or {"otel_carrier": source.get("otel_carrier", {})})
+    if leader_intake:
+        kwargs["leader_intake"] = True
     if prompt_origin and not task_control:
         kwargs["prompt_origin"] = prompt_origin
     group_status = "failed"
@@ -1082,6 +1099,13 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             execution_status(client, source, group_status)
     matrix.message_current(identity)
     sync_sessions(worker)
+    if leader_intake:
+        from leader_room_input import leader_result
+        text = leader_result(text)
+        if text == "NO_REPLY":
+            matrix.message_save_reply(identity, "NO_REPLY")
+            matrix.message_complete(identity)
+            return
     outputs = changed_outbox_files(workspace, before)
     if not outputs and text.strip() == "NO_REPLY":
         receipt = quiet_phase_receipt(source)
@@ -1300,7 +1324,15 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         native = managed_matrix_event(source, rooms, own, agents, transport)
         return native[:2] if native else None
 
-    receiver = RawWorkerSync(matrix, client, own, classify, observe,
+    def leader_intake(room, raw):
+        from leader_room_input import managed_leader_room_input
+        allowed = transport.get("groupAllowFrom") or []
+        policy = transport.get("groupPolicy")
+        if rooms.get(room) == "team" and (policy == "open" or
+                (policy == "allowlist" and (raw["sender"] in allowed or "*" in allowed))):
+            return managed_leader_room_input(room, raw, own)
+
+    receiver = RawWorkerSync(matrix, client, own, classify, observe, leader_intake=leader_intake,
         event_types=("m.room.message", "org.agentteams.coordination"),
         **({"observe_live": observe_live} if prompt_inputs else {}))
     def pending_sources(snapshot):
