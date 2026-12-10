@@ -32,8 +32,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 from pathlib import Path
 
+import yaml
+
 from bridge_state import BridgeState
 from runtime_env import desired_model, deepseek_base_url, worker_environment
+from worker_runtime_config import WORKER_CONFIG_REFRESH_SECONDS, refresh_worker_snapshot
 from matrix_channel import (
     MatrixClient,
     matrix_events,
@@ -355,19 +358,20 @@ def push_runtime_state(worker_name: str, state_path: Path) -> None:
 
 
 def refresh_runtime_config(worker_name: str, runtime_path: Path) -> bool:
-    prefix = required_env("AGENTTEAMS_STORAGE_PREFIX").rstrip("/")
-    remote = f"{prefix}/agents/{worker_name}/runtime/{runtime_path.name}"
-    temporary = runtime_path.with_suffix(runtime_path.suffix + ".remote")
-    temporary.unlink(missing_ok=True)
-    mc("cp", remote, str(temporary))
-    if not temporary.exists() or temporary.stat().st_size == 0:
-        temporary.unlink(missing_ok=True)
-        raise RuntimeError(f"controller runtime config is empty: {remote}")
-    if runtime_path.exists() and temporary.read_bytes() == runtime_path.read_bytes():
-        temporary.unlink()
+    def validate(candidate):
+        worker_environment(candidate, worker_name)
+        _, rooms = runtime_matrix_context(candidate, worker_name, required_env("AGENTTEAMS_MATRIX_DOMAIN"))
+        if not rooms:
+            raise ValueError("updated runtime.yaml contains no personalRoomId or teamRoomId")
+        return True
+
+    try:
+        return bool(refresh_worker_snapshot(runtime_path, required_env("AGENTTEAMS_STORAGE_PREFIX"), worker_name, validate))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, yaml.YAMLError) as error:
+        if not runtime_path.is_file():
+            raise
+        trace_event("runtime.config_refresh_failed", error_type=type(error).__name__)
         return False
-    temporary.replace(runtime_path)
-    return True
 
 
 SESSION_SYNC_LOCK = threading.Lock()
@@ -1440,6 +1444,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         thread.start()
         running[room] = thread
 
+    next_config_refresh = 0.0
     try:
         while not stop.is_set():
             for room, thread in list(running.items()):
@@ -1452,7 +1457,9 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     registered = True
                 if not running:
                     flush_task_handoffs(worker, own)
-                refresh_runtime_config(worker, runtime_path)
+                if time.monotonic() >= next_config_refresh:
+                    refresh_runtime_config(worker, runtime_path)
+                    next_config_refresh = time.monotonic() + WORKER_CONFIG_REFRESH_SECONDS
                 record = yaml.safe_load(runtime_path.read_text())
                 prompt_room = ((record.get("team") or {}).get("teamRoomId") or ""
                                if prompt_inputs and record["member"].get("role") == "team_leader" else "")
@@ -1609,7 +1616,7 @@ def main() -> int:
                     f"[agentteams-dsh-worker] runtime config refreshed rooms={len(room_types)}",
                     flush=True,
                 )
-            payload = initial if initial is not None else client.sync(since, 30_000)
+            payload = initial if initial is not None else client.sync(since, WORKER_CONFIG_REFRESH_SECONDS * 1_000)
             initial = None
             allowed_senders = None
             if runtime_section(runtime_path, "member").get("role") == "manager":
