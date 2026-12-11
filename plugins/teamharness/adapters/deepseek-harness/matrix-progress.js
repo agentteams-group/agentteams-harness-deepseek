@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { recoveryCall } from './managed-native.js'
 
 export function progressRunId(identity, room, eventId) {
@@ -12,6 +13,8 @@ export class MatrixProgress {
     Object.assign(this, { transport, session, runId, taskPhase })
     this.closed = false
     this.calls = new Map()
+    this.supplementId = undefined
+    this.supplements = new Set()
     this.queue = Promise.resolve()
     this.secrets = [transport.token, ...Object.entries(process.env)
       .filter(([key]) => /(?:TOKEN|PASSWORD|API_KEY|SECRET)$/.test(key)).map(([, value]) => value)]
@@ -43,12 +46,34 @@ export class MatrixProgress {
 
   observe(session, event) {
     if (session !== this.session) return
-    this.queue = this.queue.then(() => this.publish(event)).catch(error => {
+    const segment = this.supplementId
+    this.queue = this.queue.then(() => this.publish(event, segment)).catch(error => {
       console.error('Matrix native progress delivery failed:', error.message)
     })
   }
 
-  async send(block, previous) {
+  continueAfter(eventId, original, supplement) {
+    if (this.supplements.has(eventId)) return
+    this.supplements.add(eventId)
+    this.supplementId = eventId
+    const context = { original_request: original.slice(0, 2500), latest_user_message: supplement.slice(0, 2500),
+      tool_progress: [...this.calls.values()].slice(-4).map(call => call.block.status) }
+    const task = new Promise((resolve, reject) => {
+      const child = execFile('/opt/agentteams/harness-health', ['--supplement-feedback'],
+        { timeout: 9000, maxBuffer: 8192 }, (error, output) => {
+          if (error) return reject(error)
+          try { resolve(JSON.parse(output).text) } catch (parseError) { reject(parseError) }
+        })
+      child.stdin.on('error', () => {})
+      child.stdin.end(JSON.stringify(context))
+    }).then(text => {
+      if (text) return this.send({ type: 'text', text: this.safe(text) }, undefined, eventId, true)
+    }).catch(() => console.error('Matrix supplement feedback was unavailable'))
+    this.transport.deliveries.add(task)
+    task.finally(() => this.transport.deliveries.delete(task))
+  }
+
+  async send(block, previous, segment, feedback = false) {
     // DSH is a raw Matrix client: never leak progress if room encryption changes.
     try {
       await this.transport.api(`/rooms/${encodeURIComponent(this.transport.room)}/state/m.room.encryption/`)
@@ -56,41 +81,47 @@ export class MatrixProgress {
     } catch (error) {
       if (error.status !== 404 || error.code !== 'M_NOT_FOUND') throw error
     }
-    const content = { msgtype: 'm.notice', body: block.type === 'thinking' ? block.content : block.tool_name ? `${block.tool_name} · ${block.status}` : '执行过程',
+    const content = { msgtype: 'm.notice', body: block.text || (block.type === 'thinking' ? block.content : block.tool_name ? `${block.tool_name} · ${block.status}` : '执行过程'),
       'org.agentteams.progress_only': true, 'm.mentions': { user_ids: [] },
       'org.agentteams.run': { version: '1', run_id: this.runId, blocks: [block] } }
+    if (segment) content['org.agentteams.run'].supplement_event_id = segment
+    if (feedback) {
+      content['org.agentteams.run'].supplement_ack = true
+      content['m.relates_to'] = { 'm.in_reply_to': { event_id: segment } }
+    }
     return this.transport.send(previous ? { ...content, 'm.new_content': content,
       'm.relates_to': { rel_type: 'm.replace', event_id: previous } } : content)
   }
 
-  async finish(kind) {
+  async finish(kind, segment = this.supplementId) {
     if (this.closed) return
-    await this.send({ type: 'error', kind, title: { quiet: '已处理', failed: '执行失败', cancelled: '已停止' }[kind] })
+    await this.send({ type: 'error', kind, title: { quiet: '已处理', failed: '执行失败', cancelled: '已停止' }[kind] }, undefined, segment)
     this.closed = true
   }
 
-  async publish({ type, data }) {
+  async publish({ type, data }, segment) {
     if (type === 'turn/end') {
       const kind = data.reason?.kind === 'completed' ? 'quiet' : data.reason?.kind === 'error' ? 'failed' : 'cancelled'
-      await this.finish(kind)
+      await this.finish(kind, segment)
     } else if (type === 'assistant/message') {
       const summary = (data.message?.content ?? []).filter(block => block.type === 'reasoning' && block.text)
         .map(block => block.text).join('\n\n')
-      if (summary) await this.send({ type: 'thinking', content: this.safe(summary).slice(0, 4096) })
+      if (summary) await this.send({ type: 'thinking', content: this.safe(summary).slice(0, 4096) }, undefined, segment)
     } else if (type === 'tool/call' && !this.calls.has(data.callId)) {
       let args
       try { args = JSON.parse(data.arguments) } catch { args = { raw: data.arguments } }
       const block = { type: 'tool_call', tool_name: data.name, tool_call_id: data.callId,
         arguments: this.bounded(args && typeof args === 'object' && !Array.isArray(args) ? args : { value: args }),
         status: 'running', started_at: Date.now() }
-      const receipt = await this.send(block)
-      this.calls.set(data.callId, { block, eventId: receipt.event_id })
+      const receipt = await this.send(block, undefined, segment)
+      this.calls.set(data.callId, { block, eventId: receipt.event_id, segment })
     } else if (type === 'tool/result') {
       for (const result of data.message?.content ?? []) {
         const call = this.calls.get(result.toolCallId)
         if (!call || result.type !== 'tool-result') continue
-        await this.send({ ...call.block, status: result.isError ? 'failed' : 'succeeded',
-          result: this.bounded(result.content), finished_at: Date.now() }, call.eventId)
+        call.block = { ...call.block, status: result.isError ? 'failed' : 'succeeded',
+          result: this.bounded(result.content), finished_at: Date.now() }
+        await this.send(call.block, call.eventId, call.segment)
       }
     }
   }

@@ -72,6 +72,13 @@ class HealthContractTests(unittest.TestCase):
         if adapter.WIRE == 'messages':
             self.assertEqual(headers.get('Anthropic-Version'), '2023-06-01')
 
+    def test_feedback_uses_the_native_turn_gateway_projection(self):
+        with patch.dict(os.environ, DEEPSEEK_BASE_URL="https://native.test/v1",
+                DEEPSEEK_API_KEY="native-key", TEAMHARNESS_DSH_MODEL="native-model",
+                DSH_MODEL_API="openai-responses"):
+            self.assertEqual(adapter.feedback_configuration(),
+                             ("https://native.test/v1", "native-key", "native-model", "responses"))
+
     def test_errors_and_redirects_never_leak_or_become_success(self):
         for code, body, reason in [(401,{'error':'fixture-key'},'authentication'), (429,{},'rate_limit_or_quota'),
                 (503,{},'upstream_unavailable'),(302,{},'configuration'),(200,{'error':{'message':'quota fixture-key'}},'billing_or_quota'),

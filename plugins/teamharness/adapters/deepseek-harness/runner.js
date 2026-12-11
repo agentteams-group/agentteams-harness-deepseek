@@ -261,6 +261,7 @@ async function run(ctx, config, io) {
             ...receipt, id: inputId, eventId: request.event_id, sourceEventIds: [request.event_id], flush: async () => {},
           })
         }
+        interactions?.progress?.continueAfter(request.event_id, config.task, request.body)
       },
       beforeSteer: async request => {
         if (!request.source_key) return
