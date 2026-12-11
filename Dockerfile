@@ -67,11 +67,29 @@ RUN python3 /opt/agentteams/scripts/patch-workspace-prompt.py /opt/agentteams/ds
 
 COPY --from=teamharness . /opt/agentteams/plugins/teamharness/
 COPY plugins/teamharness/adapters/deepseek-harness/ /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/
-RUN mkdir -p /opt/agentteams/dsh-template /tmp/adapter-pack \
-    && DSH_HOME=/opt/agentteams/dsh-template pnpm --dir /opt/agentteams/plugins/teamharness/adapters/deepseek-harness pack --pack-destination /tmp/adapter-pack \
-    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add /tmp/adapter-pack/*.tgz \
+# Pin the pnpm store outside $HOME. The profile pnpm-workspace.yaml is the
+# effective config source (copied to workers by the entrypoint): pnpm records
+# the store in node_modules/.modules.yaml at install time and refuses to run
+# against a store recorded under a different HOME (ERR_PNPM_UNEXPECTED_STORE).
+# The image builds the profile as root, while workers run with
+# HOME=/root/agentteams-fs/agents/<worker>, so an unpinned store makes every
+# controller-driven plugin install/remove fail at runtime.
+#
+# Keep the adapter tarball at a stable path inside the image instead of deleting
+# it: the template profile references it through a file: spec in package.json,
+# and a deleted tarball makes every later whole-tree re-resolution fail with
+# ENOENT. Installing from the stable path also records the stable path as the
+# spec, so no follow-up rewrite is needed.
+ARG PNPM_STORE_DIR=/opt/agentteams/pnpm-store
+ARG ADAPTER_PACK_DIR=/opt/agentteams/adapter-pack
+RUN mkdir -p /opt/agentteams/dsh-template/profiles/headless "${ADAPTER_PACK_DIR}" \
+    && printf 'storeDir: %s\n' "${PNPM_STORE_DIR}" > /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
+    && DSH_HOME=/opt/agentteams/dsh-template pnpm --dir /opt/agentteams/plugins/teamharness/adapters/deepseek-harness pack --pack-destination "${ADAPTER_PACK_DIR}" \
+    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add "${ADAPTER_PACK_DIR}"/*.tgz \
     && cmp /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/managed-native.js /opt/agentteams/dsh-template/profiles/headless/node_modules/agentteams-teamharness-dsh/managed-native.js \
-    && rm -rf /tmp/adapter-pack
+    && grep -q "storeDir: ${PNPM_STORE_DIR}" /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
+    && grep -q "file:${ADAPTER_PACK_DIR}/" /opt/agentteams/dsh-template/profiles/headless/package.json \
+    && grep -q "${PNPM_STORE_DIR}/v11" /opt/agentteams/dsh-template/profiles/headless/node_modules/.modules.yaml
 
 COPY scripts/deepseek-harness-worker-entrypoint.sh /opt/agentteams/scripts/deepseek-harness-worker-entrypoint.sh
 COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
