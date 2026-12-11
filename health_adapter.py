@@ -30,6 +30,18 @@ def configuration():
     return native_configuration(home)
 
 
+def feedback_configuration():
+    # The native subprocess receives the projected DSH credential rather than
+    # the Controller gateway environment variable used by the health supervisor.
+    base = os.getenv("DEEPSEEK_BASE_URL")
+    key = os.getenv("DEEPSEEK_API_KEY")
+    model = os.getenv("TEAMHARNESS_DSH_MODEL")
+    if base and key and model:
+        wire = "responses" if os.getenv("DSH_MODEL_API") == "openai-responses" else WIRE
+        return base, key, model, wire
+    return configuration()
+
+
 def native_configuration(home):
     native = Path(os.getenv("OPENCLAW_CONFIG_PATH") or home / "openclaw.json")
     doc = json.loads(native.read_text())
@@ -116,7 +128,7 @@ def main():
     args = parser.parse_args()
     if args.supplement_feedback:
         from runtime_feedback import run_feedback_command
-        run_feedback_command(configuration)
+        run_feedback_command(feedback_configuration)
         return
     if args.autonomous_check:
         from autonomous_checks import run_model_command
