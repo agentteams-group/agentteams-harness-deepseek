@@ -82,7 +82,19 @@ export TEAMHARNESS_DSH_MODEL="$(python3 /opt/agentteams/scripts/runtime_env.py m
 # explicit DEEPSEEK_BASE_URL override instead of freezing the initial route.
 
 mkdir -p "${DSH_HOME}"
-cp -a /opt/agentteams/dsh-template/. "${DSH_HOME}/"
+# Seed the profile idempotently instead of overwriting it: the profile's own
+# manifest (package.json / cordis.yml / node_modules) is the source of truth
+# for profile-level plugin state. A blanket template copy on every startup
+# silently reverts any install/remove performed since the last start, turning
+# the controller's apply-restart semantics (install -> restart -> in effect)
+# into install -> restart -> gone. cp -an seeds missing template files while
+# leaving everything the worker already owns untouched.
+cp -an /opt/agentteams/dsh-template/. "${DSH_HOME}/"
+# Keep the legacy file:/tmp/adapter-pack/ spec resolvable for profiles seeded
+# by older images: recreate the scratch location from the stable in-image
+# copy on every startup.
+mkdir -p /tmp/adapter-pack
+cp -f /opt/agentteams/adapter-pack/*.tgz /tmp/adapter-pack/ 2>/dev/null || true
 mkdir -p "${DSH_HOME}/sessions" "${TEAMHARNESS_WORKSPACE}"
 if ! PYTHONPATH=/opt/agentteams/scripts/lib python3 -c 'from task_recovery import enabled; raise SystemExit(not enabled())' && jq -e 'any((.rooms // {})[]; .ready == true)' "${RUNTIME_DIR}/matrix-bridge-state.json" >/dev/null 2>&1; then
     log "Restoring required DeepSeek Harness sessions"
