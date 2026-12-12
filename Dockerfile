@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 FROM node:24-bookworm-slim
 
-ARG DSH_VERSION=0.1.1-rc.2
+ARG DSH_VERSION=0.3.0-rc.1
 ARG NODE_MIN_VERSION=24.22.1
 ARG PNPM_STORE_DIR=/opt/agentteams/pnpm-store
 ARG PNPM_MINIMUM_RELEASE_AGE=0
@@ -43,23 +43,17 @@ ENV PATH="/opt/venv/agentteams/bin:${PATH}" \
 COPY --from=public-cli /out/agt /usr/local/bin/agt
 
 COPY package.json /opt/agentteams/dsh/package.json
-# Keep rc.2's Cordis services at its tested source snapshot versions.
-# Newer compatible-range packages changed the loader/HMR service APIs.
+# Pin the Cordis service versions that DSH 0.3.0 was built against: its
+# compatible ranges move the loader/HMR service APIs, so a stale snapshot
+# breaks dsh-app-boot at import time.
 RUN npm install --global "pnpm@11.7.0" \
     && npm install --prefix /opt/agentteams/dsh --omit=dev "@deepseek-ai/dsh@${DSH_VERSION}" \
     && ln -s /opt/agentteams/dsh/node_modules/.bin/dsh /usr/local/bin/dsh \
     && npm cache clean --force
 
-# rc.2 overwrites a streamed tool ID with empty continuation deltas. Keep
-# the earlier ID so tool results remain valid when sessions are restored.
-RUN python3 - <<'PY'
-from pathlib import Path
-path = Path('/opt/agentteams/dsh/node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js')
-source = path.read_text()
-old = 'if (call.id !== void 0) block.callId = call.id;'
-assert source.count(old) == 1, 'Revalidate the DSH tool-call ID compatibility fix'
-path.write_text(source.replace(old, 'if (call.id) block.callId = call.id;'))
-PY
+# DSH 0.3.0 fixed the streamed tool-call ID overwrite upstream: the request
+# serializer now keeps the call ids of empty tool results, so the 0.1.x shim
+# no longer applies and is dropped on this line.
 
 # rc.2 turns server-returned isError into an untyped exception, losing its terminal origin.
 COPY scripts/patch-native-mcp.py /opt/agentteams/scripts/patch-native-mcp.py
