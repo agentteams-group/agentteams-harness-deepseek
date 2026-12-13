@@ -16,6 +16,27 @@ from task_recovery import RecoveryConflict, RecoveryUnavailable
 
 
 class ManagedMatrixTest(unittest.TestCase):
+    def test_media_steer_uses_native_workspace_before_acceptance(self):
+        with tempfile.TemporaryDirectory() as root:
+            client = Mock()
+            client.download_media.return_value = (b"picture", "image/png")
+            native = Mock(return_value=True)
+            group = Mock()
+            control = {"action": "steer", "key": "source", "event_id": "$photo", "kind": "image",
+                       "sender": "@human:test", "mxc_url": "mxc://test/photo", "body": "inspect it",
+                       "filename": "sample.png"}
+            steer = bridge.media_steer(native, client, "!room:test", Path(root))
+            bridge.poll_group_steers(group, [control], steer)
+            event = native.call_args.args[0]
+            self.assertEqual(event["source_key"], "source")
+            self.assertIn("inspect it", event["body"])
+            self.assertIn("sample.png", event["body"])
+            self.assertEqual(next(Path(root).rglob("*.png")).read_bytes(), b"picture")
+            group.settle.assert_called_once_with(control, "accepted", "")
+            client.download_media.side_effect = OSError("missing")
+            self.assertFalse(steer({**control, "kind": "file", "event_id": "$file"}))
+            native.assert_called_once()
+
     def test_group_steer_retries_durability_and_only_requeues_unapplied_inputs(self):
         supplement = {"action": "steer", "key": "original"}
         for responses, outcomes in [

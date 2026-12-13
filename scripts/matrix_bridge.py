@@ -710,6 +710,20 @@ def report_task_stop(identity):
             and result["task"].get("resultStatus") == "BLOCKED")
 
 
+def media_steer(native, client, room, workspace):
+    """Use ordinary inbox file handling before the native input can be consumed."""
+    def steer(event):
+        if event.get("kind") in {"image", "file"}:
+            try:
+                prompt, _ = materialize_attachment({**event, "room_id": room}, client, workspace,
+                    int(os.getenv("AGENTTEAMS_MATRIX_ATTACHMENT_MAX_BYTES", 25 * 1024 * 1024)))
+            except (OSError, RuntimeError, ValueError):
+                return False
+            event = {**event, "body": prompt}
+        return native(event)
+    return steer
+
+
 def poll_group_steers(group, pending, steer):
     while pending:
         control = pending[0]
@@ -746,7 +760,7 @@ class TaskRoomControls:
             from group_matrix import GroupRun
             self.next_start = time.monotonic() + 2
             self.group = GroupRun.start("deepseek-harness", self.room, self.sender, progress_run_id(self.identity),
-                                        request=lambda *args: self.client.request(*args, timeout=5), task=self.identity)
+                                        request=lambda *args: self.client.request(*args, timeout=5), task=self.identity, steer_media=True)
         if not self.group:
             return False
         self.pending.extend(self.group.poll())
@@ -843,7 +857,8 @@ def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_us
             continue
         controls = TaskRoomControls(client, task["room_id"], kwargs["sender"], kwargs["identity"])
         kwargs["poll_control"] = lambda steer: (task_stopped(recovery, task_id, team, task["execution"])
-            or controls.poll(steer) or bool(poll_supplements and poll_supplements(task, team, steer)))
+            or controls.poll(media_steer(steer, client, task["room_id"], task_workspace))
+            or bool(poll_supplements and poll_supplements(task, team, media_steer(steer, client, task["room_id"], task_workspace))))
         text = recovery.resume_text({**task, "team_id": team, "spec": claimed["spec"]})
         # Reserve before execution. An unknown tool failure must not enter the
         # ordinary Matrix event retry loop or start another turn in this boot.
@@ -1045,7 +1060,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     if not leader_intake and not source.get("coordination_session") and not poll_control and find_spec("group_matrix"):
         from group_matrix import GroupRun
         group = GroupRun.start("deepseek-harness", source["room_id"], source["sender"],
-                               progress_run_id(identity), request=lambda *args: client.request(*args, timeout=5))
+                               progress_run_id(identity), steer_media=True, request=lambda *args: client.request(*args, timeout=5))
     waiting = []
     def new_prompt():
         if task_control or source.get("_history_incomplete"):
@@ -1068,7 +1083,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             return True
         if group:
             waiting.extend(group.poll())
-            group_stop = poll_group_steers(group, waiting, steer)
+            group_stop = poll_group_steers(group, waiting, media_steer(steer, client, source["room_id"], workspace))
             if group_stop is not None:
                 return True
         return False
@@ -1191,7 +1206,7 @@ def execution_status(client, event, status, message_id=None):
             "completed": "本轮已结束", "failed": "执行失败",
         }[status],
         "com.agentteams.execution": {"run_id": event["event_id"], "status": status,
-            "capabilities": ["stop", "steer"], "steering_mode": "native",
+            "capabilities": ["stop", "steer", "steer_media"], "steering_mode": "native",
             **({"message_id": message_id} if message_id else {})},
     }, f"{event['event_id']}:execution:{status}")
 
@@ -1472,7 +1487,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             trace_event("prompt.origin", event_id=source["event_id"], current_matrix_input=bool(origin))
         recover_message(client, matrix, sessions, source, own, agents, worker, directory, timeout,
             admit=lambda room, raw: classify(room, raw) == ("message", None) or leader_intake(room, raw),
-            poll_control=(lambda _, steer: direct_controls(source, steer)) if direct else None,
+            poll_control=(lambda _, steer: direct_controls(source, media_steer(steer, client, source["room_id"], directory))) if direct else None,
             **({"prompt_origin": origin} if origin else {}))
 
     def run_task(tasks, entry, notifications):
@@ -1732,7 +1747,7 @@ def main() -> int:
                             resume=resume,
                             event_id=event["event_id"],
                             attempt=attempts,
-                            poll_control=(lambda steer: poll_direct_control(client, since, event, state, own_user_id, room_types, agent_user_ids, allowed_senders, steer)) if direct else None,
+                            poll_control=(lambda steer: poll_direct_control(client, since, event, state, own_user_id, room_types, agent_user_ids, allowed_senders, media_steer(steer, client, event["room_id"], workspace))) if direct else None,
                             room_id=event["room_id"],
                             sender=event["sender"],
                             source_event_ids=state.data["events"][event["event_id"]].get("direct_input_ids", [event["event_id"]]),
