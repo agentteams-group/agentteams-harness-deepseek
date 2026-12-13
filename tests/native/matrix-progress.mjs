@@ -79,3 +79,31 @@ test('progress refuses encrypted rooms and does not reinterpret display failure 
   assert.equal(session.events.at(-1).type, 'tool/call')
   await ctx.registry.delete(SessionStore)
 })
+
+test('reasoning chunks publish before the message and close on the original event', async () => {
+  const ctx = new Context()
+  await ctx.plugin(SessionStore).await()
+  const sent = []
+  const transport = installMatrixInteractions(ctx, {
+    url: 'http://matrix.test', token: 'private-matrix-token', room: '!task', sender: '@owner',
+    request: async (_url, options) => {
+      if (options.method === 'GET') return Response.json({errcode: 'M_NOT_FOUND'}, {status: 404})
+      sent.push(JSON.parse(options.body)); return Response.json({event_id: '$' + sent.length})
+    },
+  })
+  const session = ctx.sessions.create('stream-test', {meta: {cwd: '/tmp'}})
+  transport.bindProgress(session, 'deepseek:task:one:1')
+  session.append('turn/start', {turn: 1})
+  for (const text of ['first', ' second']) {
+    session.append('assistant/chunk', {turn: 1, step: 1, chunk: {type: 'reasoning-delta', index: 0, text}})
+  }
+  await transport.flush()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]['org.agentteams.run'].blocks[0].isStreaming, true)
+  session.append('assistant/message', {turn: 1, step: 1, message: {role: 'assistant', content: [
+    {type: 'reasoning', text: 'first second final'},
+  ]}}, {surfaceOp: 'append'})
+  await transport.flush()
+  assert.deepEqual(sent[1]['m.relates_to'], {rel_type: 'm.replace', event_id: '$1'})
+  assert.equal(sent[1]['m.new_content']['org.agentteams.run'].blocks[0].content, 'first second final')
+})

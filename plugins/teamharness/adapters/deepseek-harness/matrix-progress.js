@@ -93,8 +93,17 @@ export class MatrixProgress {
       'm.relates_to': { rel_type: 'm.replace', event_id: previous } } : content)
   }
 
+  async finishReasoning(summary, segment) {
+    const stream = this.reasoning
+    this.reasoning = undefined
+    const text = summary || stream?.text
+    if (text) await this.send({ type: 'thinking', content: this.safe(text).slice(0, 4096), isStreaming: false },
+      stream?.eventId, stream ? stream.segment : segment)
+  }
+
   async finish(kind, segment = this.supplementId) {
     if (this.closed) return
+    await this.finishReasoning()
     await this.send({ type: 'error', kind, title: { quiet: '已处理', failed: '执行失败', cancelled: '已停止' }[kind] }, undefined, segment)
     this.closed = true
   }
@@ -103,10 +112,22 @@ export class MatrixProgress {
     if (type === 'turn/end') {
       const kind = data.reason?.kind === 'completed' ? 'quiet' : data.reason?.kind === 'error' ? 'failed' : 'cancelled'
       await this.finish(kind, segment)
+    } else if (type === 'assistant/chunk' && data.chunk?.type === 'reasoning-delta' && data.chunk.text) {
+      if (this.reasoning && (data.turn !== this.reasoning.turn || data.step !== this.reasoning.step)) {
+        await this.finishReasoning()
+      }
+      const stream = this.reasoning ??= { turn: data.turn, step: data.step, text: '', segment }
+      stream.text = (stream.text + data.chunk.text).slice(0, 4096)
+      const now = Date.now()
+      if (stream.last != null && now - stream.last < 2000) return
+      stream.last = now
+      const receipt = await this.send({ type: 'thinking', content: this.safe(stream.text), isStreaming: true },
+        stream.eventId, stream.segment)
+      stream.eventId ??= receipt.event_id
     } else if (type === 'assistant/message') {
       const summary = (data.message?.content ?? []).filter(block => block.type === 'reasoning' && block.text)
         .map(block => block.text).join('\n\n')
-      if (summary) await this.send({ type: 'thinking', content: this.safe(summary).slice(0, 4096) }, undefined, segment)
+      await this.finishReasoning(summary, segment)
     } else if (type === 'tool/call' && !this.calls.has(data.callId)) {
       let args
       try { args = JSON.parse(data.arguments) } catch { args = { raw: data.arguments } }
