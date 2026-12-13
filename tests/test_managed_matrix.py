@@ -235,6 +235,28 @@ class ManagedMatrixTest(unittest.TestCase):
         self.assertEqual([(notice["run_id"], notice["status"]) for notice in notices],
                          [("$source", "running"), ("$source", "stopped")])
 
+    def test_recovered_history_is_context_before_an_independent_question(self):
+        self.claim["resume_text"] = "今天还有别的 Issue 吗？"
+        history = [{"sender": "@agent", "text": "要启动 #185 吗？", "event_id": "$old"}]
+        native = self.enterContext(patch.object(bridge, "run_dsh", return_value="NO_REPLY"))
+        self.enterContext(patch("worker_matrix_raw.raw_room_history", return_value=history))
+        self.enterContext(patch.object(bridge, "sync_sessions"))
+        self.recover()
+        prompt = native.call_args.args[0]
+        self.assertIn("#185", prompt)
+        self.assertIn("Answer a new topic independently", prompt)
+        self.assertTrue(prompt.endswith(self.claim["resume_text"]))
+
+    def test_reminder_does_not_read_chat_history(self):
+        self.native.update(body="check reminders", coordination_session="coordination-assistant:cycle",
+            _task_protocol_meta={"teamharness_coordination": {"kind": "assistant_digest"}})
+        native = self.enterContext(patch.object(bridge, "run_dsh", return_value="NO_REPLY"))
+        history = self.enterContext(patch("worker_matrix_raw.raw_room_history", return_value=[]))
+        self.enterContext(patch.object(bridge, "sync_sessions"))
+        self.recover()
+        history.assert_not_called()
+        self.assertEqual(native.call_args.args[0], "check reminders")
+
     def test_verified_task_controls_do_not_replay_room_or_raw_envelope(self):
         self.native.update(body="核对最终交付", kind="text",
             _task_protocol_meta={"teamharness_coordination": {"kind": "main_task_ready"}})

@@ -41,6 +41,7 @@ from matrix_channel import (
     MatrixClient,
     matrix_events,
     matrix_transaction_id,
+    outbox_transaction_key,
     text_events,
     visible_matrix_user_ids,
 )
@@ -243,6 +244,8 @@ def materialize_attachment(
         f"它已保存到 Workspace 相对路径 `{relative}`（类型 {mimetype}）。"
         "请读取这个文件并完成用户请求；需要回传的文件请写入 Workspace 的 `outbox/` 目录。"
     )
+    if event.get("filename") and event["body"] != event["filename"]:
+        prompt += "\nUser request: " + event["body"]
     return prompt, resolved
 
 
@@ -267,6 +270,14 @@ def snapshot_outbox(workspace: Path) -> dict[str, str]:
 def changed_outbox_files(workspace: Path, before: dict[str, str]) -> list[str]:
     after = snapshot_outbox(workspace)
     return sorted(relative for relative, digest in after.items() if before.get(relative) != digest)
+
+
+def changed_outbox_transactions(workspace: Path, before: dict[str, str], room_id: str, event_id: str) -> dict[str, str]:
+    return {
+        relative: outbox_transaction_key(room_id, event_id, relative, digest)
+        for relative, digest in snapshot_outbox(workspace).items()
+        if before.get(relative) != digest
+    }
 
 
 def workspace_output_path(workspace: Path, relative: str) -> Path:
@@ -310,6 +321,8 @@ def send_output_paths(
     relative_paths: list[str],
     mentioned_user_ids: list[str] | None = None,
     auto_source_mention: bool = False,
+    *,
+    transaction_keys: dict[str, str] | None = None,
 ) -> list[Path]:
     sent: list[Path] = []
     for relative in sorted(relative_paths):
@@ -320,7 +333,7 @@ def send_output_paths(
             room_id,
             path,
             event_id,
-            f"{event_id}:file:{relative}",
+            transaction_keys[relative] if transaction_keys is not None else f"{event_id}:file:{relative}",
             mentioned_user_ids,
             auto_source_mention,
         )
@@ -498,6 +511,8 @@ def run_dsh(
             "role": environment.get("AGENTTEAMS_AGENT_ROLE", "worker"),
             "meta": native_meta,
         })
+        if native_event.startswith("$") and not native_meta.get("teamharness_coordination"):
+            environment["TEAMHARNESS_ARTIFACT_CONTEXT"] = json.dumps([room_id, native_event, str(workspace.resolve() / "outbox")])
     if identity:
         environment.update(TEAMHARNESS_EXECUTION_IDENTITY=json.dumps(identity), TEAMHARNESS_MATRIX_SOURCE_KEY=source_key,
             TEAMHARNESS_SOURCE_EVENT_ID=(source_event_ids or [""])[0], TEAMHARNESS_DSH_ATTACH_ONLY=str(attach_only).lower())
@@ -989,7 +1004,7 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
 def recover_message(client, matrix, sessions, source, own, agents, worker, workspace, timeout, *, admit,
                     poll_control=None, prompt_origin=""):
     from task_recovery import RecoveryConflict
-    from worker_matrix_raw import raw_room_history, require_unencrypted_room
+    from worker_matrix_raw import raw_room_history, require_unencrypted_room, room_history_context
 
     key = source["source_key"]
     claim = matrix.message_claim(key)
@@ -1006,7 +1021,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     reuse = bool(cached and sessions.usable(view, cached, native_session_digest(cached)))
     ref = cached if reuse else "session-message-" + uuid.uuid4().hex
     control = source.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
-    task_control = control.get("kind") in {"handoff", "task_submitted", "main_task_ready"}
+    task_control = control.get("kind") in {"handoff", "task_submitted", "main_task_ready", "assistant_digest"}
     task = source["body"] if task_control else claim["resume_text"]
     leader_intake = source.get("_leader_intake", False)
     if leader_intake:
@@ -1036,7 +1051,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         if task_control or source.get("_history_incomplete"):
             return task
         history = raw_room_history(client, matrix, own, source["room_id"], source["event_id"], admit)
-        return task + ("\nEarlier Matrix messages:\n" + json.dumps(history, ensure_ascii=False) if history else "")
+        return room_history_context(history, own) + task if history else task
     def stopped(steer):
         nonlocal direct_stop, group_stop
         from task_recovery import RecoveryUnavailable
@@ -1145,7 +1160,8 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
                 relative = (workspace / "outbox" / call["id"]).relative_to(Path(os.environ.get("TEAMHARNESS_WORKSPACE", workspace)))
                 prefix = required_env("AGENTTEAMS_STORAGE_PREFIX").rstrip("/")
                 mc("cp", str(path), f"{prefix}/agents/{worker}/workspace/{relative.as_posix()}")
-                event = client.send_file(room, path, source["event_id"], key + ":file:" + call["id"], before_send=before_send)
+                txn = outbox_transaction_key(room, source["event_id"], call["id"], call["arguments"]["sha256"])
+                event = client.send_file(room, path, source["event_id"], txn, before_send=before_send)
                 if not isinstance(event, str) or not event.startswith("$"):
                     raise RecoveryConflict("Matrix file delivery is unconfirmed")
                 receipts.append({"id": call["id"], "content": {**call["arguments"], "event_id": event}})
@@ -1455,7 +1471,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         if prompt_room:
             trace_event("prompt.origin", event_id=source["event_id"], current_matrix_input=bool(origin))
         recover_message(client, matrix, sessions, source, own, agents, worker, directory, timeout,
-            admit=lambda room, raw: classify(room, raw) == ("message", None),
+            admit=lambda room, raw: classify(room, raw) == ("message", None) or leader_intake(room, raw),
             poll_control=(lambda _, steer: direct_controls(source, steer)) if direct else None,
             **({"prompt_origin": origin} if origin else {}))
 
@@ -1724,9 +1740,11 @@ def main() -> int:
                         )
                         sync_sessions(worker_name)
                         state.mark_session_ready(event.get("coordination_session", event["room_id"]))
-                        output_paths = changed_outbox_files(workspace, outbox_before)
+                        transactions = changed_outbox_transactions(workspace, outbox_before, event["room_id"], event["event_id"])
+                        output_paths = list(transactions)
                         sync_output_paths(worker_name, workspace, output_paths)
                         state.mark_answer(event["event_id"], answer, output_paths)
+                        state.data["events"][event["event_id"]]["output_transactions"] = transactions
                         state.save()
                         push_runtime_state(worker_name, state_path)
                     else:
@@ -1761,6 +1779,7 @@ def main() -> int:
                         output_paths,
                         [source_agent] if source_agent else [],
                         bool(source_agent),
+                        transaction_keys=state.data["events"][event["event_id"]].get("output_transactions"),
                         **({"progress_only": True} if event.get("coordination_session") else {}),
                     )
                     state.mark_completed(event["event_id"], reply_event_id)

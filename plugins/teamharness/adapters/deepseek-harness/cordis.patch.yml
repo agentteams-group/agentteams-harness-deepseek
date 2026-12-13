@@ -69,6 +69,9 @@
           AGENTTEAMS_PLUGIN_DIR: !!js process.env.AGENTTEAMS_PLUGIN_DIR
           TEAMHARNESS_RUNTIME_CONFIG: !!js process.env.TEAMHARNESS_RUNTIME_CONFIG
           TEAMHARNESS_WORKSPACE: !!js process.env.TEAMHARNESS_WORKSPACE
+          TEAMHARNESS_ARTIFACT_CONTEXT: !!js process.env.TEAMHARNESS_ARTIFACT_CONTEXT || ''
+          PYTHONPATH: !!js >-
+            ['/opt/agentteams/scripts', process.env.PYTHONPATH].filter(Boolean).join(':')
           AGENTTEAMS_MATRIX_URL: !!js process.env.AGENTTEAMS_MATRIX_URL || ''
           AGENTTEAMS_MATRIX_DOMAIN: !!js process.env.AGENTTEAMS_MATRIX_DOMAIN || ''
           AGENTTEAMS_MATRIX_USER_ID: !!js process.env.AGENTTEAMS_MATRIX_USER_ID || ''

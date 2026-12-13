@@ -153,6 +153,10 @@ def matrix_transaction_id(key: str) -> str:
     return "dsh-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:48]
 
 
+def outbox_transaction_key(room_id: str, source_event_id: str, relative_path: str, sha256: str) -> str:
+    return "outbox:" + json.dumps([room_id, source_event_id, relative_path, sha256], separators=(",", ":"))
+
+
 class MatrixClient:
     """Authenticated Matrix client with idempotent room-message delivery."""
 
