@@ -565,11 +565,12 @@ class RoomSessionContinuationTest(unittest.TestCase):
             runtime = Path(directory) / 'runtime.yaml'
             for explicit in ('', 'https://api.deepseek.com'):
                 with patch.dict(os.environ, {'TEAMHARNESS_RUNTIME_CONFIG': str(runtime), 'TEAMHARNESS_DSH_MODEL': 'stale-model', 'DEEPSEEK_BASE_URL': explicit, 'AGENTTEAMS_AI_GATEWAY_URL': 'http://fallback'}, clear=True):
-                    for model, gateway in [('first-model', 'http://first-route'), ('second-model', 'http://second-route')]:
+                    for model, gateway in [('gpt-6.3-astra', 'http://first-route'), ('second-model', 'http://second-route')]:
                         runtime.write_text(f'desired:\n  model:\n    model: {model}\n    gatewayUrl: {gateway}\n')
                         run_dsh('continue', Path(directory), 30, session_id='session-model', resume=True, event_id='$model', attempt=1)
                         env = mocked_run.call_args.kwargs['env']
                         self.assertEqual(env['TEAMHARNESS_DSH_MODEL'], model)
+                        self.assertEqual(env.get('DSH_MODEL_API'), 'openai-responses' if model == 'gpt-6.3-astra' else None)
                         self.assertEqual(env['DEEPSEEK_BASE_URL'], explicit or gateway + '/v1')
 
     def test_room_session_is_restored_after_bridge_restart(self):

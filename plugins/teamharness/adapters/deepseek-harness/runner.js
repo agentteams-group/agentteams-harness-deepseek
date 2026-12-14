@@ -10,7 +10,7 @@ import { freezeMessage, MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
-import { matrixEventMessageId } from './message-id.js'
+import { creationHint, matrixEventMessageId } from './message-id.js'
 import { executeTaskAttempt } from './turn.js'
 import { openSteering } from './steering.js'
 import { checkpointInput } from './session-receipt.js'
@@ -19,6 +19,7 @@ import { runtimeRecord } from './runtime-logging.js'
 import { checkExecution, commitMatrixSource, installExecutionGuard, recoveryCall } from './managed-native.js'
 import { appendConfirmedHandoffs, bindNativeTaskHistory, installPublicTask, preparePublicTask } from './public-task.js'
 import { NativeTrace } from './native-trace.js'
+import { captureContext, compactContext } from './context-usage.js'
 import { progressRunId } from './matrix-progress.js'
 
 
@@ -113,6 +114,15 @@ async function run(ctx, config, io) {
 
   const selection = defaultModel.currentSelection()
   const sessionId = SessionId(config.sessionId || `session-${randomUUID()}`)
+  if (process.env.TEAMHARNESS_DSH_COMPACT === 'true') {
+    if (!config.resume || !config.sessionId) throw new Error('DSH requires a bound session')
+    const { agent } = await openAgent(ctx, sessionId, true, selection)
+    await compactContext(ctx, agent)
+    await captureContext(ctx, agent, selection)
+    io.stdout.write('COMPACTED\n')
+    io.exit(0)
+    return
+  }
   const identity = JSON.parse(process.env.TEAMHARNESS_EXECUTION_IDENTITY || 'null')
   const frame = JSON.parse(process.env.TEAMHARNESS_NATIVE_TASK_CONTEXT || 'null')
   if (frame) {
@@ -294,7 +304,7 @@ async function run(ctx, config, io) {
         whenIdle: () => agent.whenIdle(),
         flush: () => sessions.flush(agent.session),
       })
-      const input = (frame?.meta.event_id?.startsWith('$') ? `[Message ${frame.meta.event_id}]\n` : '') + config.task
+      const input = creationHint(publicTask?.context) + (frame?.meta.event_id?.startsWith('$') ? `[Message ${frame.meta.event_id}]\n` : '') + config.task
       const resumeOutputLimit = identity?.task_id && publicTask?.context.execution ? () => {
         // Checks the same task/owner and rejects any unverified tool effect.
         checkExecution(identity)
@@ -311,6 +321,8 @@ async function run(ctx, config, io) {
 
     await receiptCheckpoint.catch(() => {})
     await interactions?.flush()
+    // Metering is local and must never make a completed operation retry.
+    await captureContext(ctx, agent, selection).catch(() => io.stderr.write('DSH context measurement unavailable\n'))
     io.stdout.write((publicTask?.displayText ?? outcome?.text ?? '') + '\n')
     if (outcome?.reason?.kind === 'error') {
       io.stderr.write(`dsh: ${outcome.reason.error.code}: ${outcome.reason.error.message}\n`)

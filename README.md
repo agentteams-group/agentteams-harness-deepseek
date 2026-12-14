@@ -74,9 +74,9 @@ Live Kubernetes checks in `tests/k8s_lifecycle_smoke.ps1` and
 `tests/team_e2e_smoke.ps1` require an existing stack and model credentials;
 unit/image smoke tests do not claim to verify that live environment.
 
-For a gateway model using the Responses API, set the member environment variable
-`DSH_MODEL_API=openai-responses`. The managed profile selects the installed
-`dsh-llm-pi-ai` native adapter and its projected gateway credential; the default
-DeepSeek protocol remains unchanged when this option is absent.
+Managed gateway models whose alias starts with `gpt-` default to the Responses
+API. Other models keep the DeepSeek default. Set `DSH_MODEL_API` explicitly to
+override the default. With `DSH_MODEL_API=openai-responses`, the managed profile
+uses the installed `dsh-llm-pi-ai` adapter and its projected gateway credential.
 
 Task turns have no implicit one-hour Harness deadline. Set `AGENTTEAMS_DSH_TASK_TIMEOUT_SECONDS` only when you explicitly want a wall-clock limit. Temporary Controller unavailability during control polling defers that lookup; a confirmed stop, ownership change or configured timeout still terminates and reaps the owned native process group.

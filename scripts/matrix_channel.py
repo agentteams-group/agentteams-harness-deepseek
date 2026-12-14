@@ -52,7 +52,7 @@ def matrix_events(
             if "org.agentteams.coordination" in content or content.get("org.agentteams.progress_only") is True:
                 try:
                     from task_coordination import notification, IgnoredNotification
-                    packet = notification(content, room_id, sender, own_user_id)
+                    packet = notification(content, room_id, sender, own_user_id, event_id=event["event_id"])
                 except (ImportError, ValueError):
                     continue  # Control packets fail closed on old or mismatched images.
                 found.append({"room_id": room_id, "event_id": event["event_id"],

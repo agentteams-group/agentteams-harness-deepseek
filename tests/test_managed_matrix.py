@@ -288,6 +288,27 @@ class ManagedMatrixTest(unittest.TestCase):
         self.assertEqual(native.call_args.args[0], "核对最终交付")
         history.assert_not_called()
 
+    def test_silent_closure_recovers_without_rerunning_the_model_or_sending_no_reply(self):
+        self.native.update(body="close", _task_protocol_meta={"teamharness_coordination": {
+            "kind": "main_task_ready", "id": "a" * 32}})
+        native = self.enterContext(patch.object(bridge, "run_dsh", return_value="NO_REPLY"))
+        self.enterContext(patch.object(bridge, "sync_sessions"))
+        saved = {**self.claim, "recovery": "deliver", "saved_result": "NO_REPLY"}
+        self.matrix.message_save_reply.return_value = saved
+        self.matrix.recovery.request.side_effect = [{"active": True}, {"retry_queued": True}, {"reused": True}]
+        with self.assertRaises(RecoveryUnavailable):
+            self.recover()
+        self.matrix.message_complete.assert_not_called()
+        self.matrix.message_save_reply.assert_called_once_with(self.identity, "NO_REPLY")
+        self.matrix.message_claim.return_value = saved
+        self.recover()
+        self.recover()
+        self.matrix.recovery.request.assert_called_with("POST", "coordination/events/" + "a" * 32 + "/phase",
+            {"action": "retry", "native_event_id": "$source", "process_id": "p"})
+        self.assertEqual(self.matrix.message_complete.call_count, 2)
+        self.matrix.message_cancel.assert_not_called()
+        native.assert_called_once()
+
     def test_settled_planning_is_completed_quietly_including_delivery_recovery(self):
         self.native.update(body="规划当前任务", coordination_session="coordination-handoff:main",
             _task_protocol_meta={"teamharness_coordination": {"kind": "handoff", "id": "a" * 32}})

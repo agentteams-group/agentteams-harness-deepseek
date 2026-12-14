@@ -12,6 +12,7 @@ except ModuleNotFoundError as error:
     def tracks_native_activity(target):
         return target
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -473,8 +474,16 @@ def run_dsh(
     protocol_meta: dict | None = None,
     prompt_origin: str = "",
     leader_intake: bool = False,
+    compact: bool = False,
 ) -> str:
     environment = os.environ.copy()
+    environment.pop("TEAMHARNESS_DSH_COMPACT", None)
+    environment.pop("TEAMHARNESS_DSH_USAGE_PATH", None)
+    if compact:
+        environment["TEAMHARNESS_DSH_COMPACT"] = "true"
+    if room_id and environment.get("DSH_HOME") and (compact or not (
+            (protocol_meta or {}).get("teamharness_coordination") or (identity or {}).get("task_id"))):
+        environment["TEAMHARNESS_DSH_USAGE_PATH"] = str(context_path(room_id))
     runtime_path = environment.get("TEAMHARNESS_RUNTIME_CONFIG")
     projection = worker_environment(Path(runtime_path), environment.get("AGENTTEAMS_WORKER_NAME", "")) if runtime_path else {}
     if projection:
@@ -487,6 +496,9 @@ def run_dsh(
             environment.get("DEEPSEEK_BASE_URL", ""),
             environment.get("AGENTTEAMS_AI_GATEWAY_URL", ""), gateway,
         )
+    # The native DeepSeek adapter sends provider-specific thinking options that GPT rejects.
+    if environment.get("TEAMHARNESS_DSH_MODEL", "").rsplit("/", 1)[-1].lower().startswith("gpt-"):
+        environment.setdefault("DSH_MODEL_API", "openai-responses")
     environment.pop("AGENTTEAMS_WORKER_GATEWAY_KEY", None)
     environment.update(
         {
@@ -923,7 +935,7 @@ def managed_matrix_event(source, room_types, own, agents, transport):
 
     room, raw = source["room_id"], source["input"]
     content, sender = raw.get("content") or {}, raw.get("sender")
-    if not sender or raw.get("unsigned", {}).get("redacted_because"):
+    if not sender or (raw.get("unsigned") or {}).get("redacted_because"):
         return None
     if raw.get("type") == "org.agentteams.coordination" and "org.agentteams.coordination" not in content:
         return None
@@ -984,6 +996,15 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
     from worker_matrix_raw import publish_raw_saved
 
     identity, text = claim["identity"], claim["saved_result"]
+    packet = (source.get("_task_protocol_meta") or {}).get("teamharness_coordination") or {}
+    if packet.get("kind") == "main_task_ready" and text.strip() == "NO_REPLY":
+        # Retry the saved delivery, never replay inference after an uncertain RPC.
+        from task_recovery import RecoveryUnavailable
+        status = matrix.recovery.request("POST", "coordination/events/" + packet["id"] + "/phase",
+            {"action": "retry", "native_event_id": source["event_id"], "process_id": identity["process_id"]})
+        if not any(status.get(k) is True for k in ("settled", "retry_queued", "reused", "replaced", "failed")):
+            raise RecoveryUnavailable("Task closure has no confirmed disposition")
+        return matrix.message_complete(identity)
     if source.get("_leader_intake"):
         from leader_room_input import quiet_leader_result
         if quiet_leader_result(text):
@@ -1137,6 +1158,9 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             matrix.message_complete(identity)
             return
     outputs = changed_outbox_files(workspace, before)
+    if control.get("kind") == "main_task_ready" and control.get("id") and text.strip() == "NO_REPLY":
+        saved = matrix.message_save_reply(identity, "NO_REPLY")
+        return deliver_managed_message(client, matrix, saved, source, own, agents)
     if not outputs and text.strip() == "NO_REPLY":
         receipt = quiet_phase_receipt(source)
         if receipt and phase_settled(source, matrix, identity):
@@ -1278,9 +1302,54 @@ class HealthHandler(BaseHTTPRequestHandler):
         return
 
 
-def serve_health() -> None:
+def context_path(room):
+    digest = hashlib.sha256(room.encode()).hexdigest()
+    return Path(required_env("DSH_HOME")) / ("agentteams-context-" + digest + ".json")
+
+
+def context_control(state, workspace, worker_name):
+    try:
+        from chat_context_http import RoomContextControl
+    except ImportError:
+        print("[agentteams-dsh] Core context transport unavailable", flush=True)
+        return None
+
+    def read(room):
+        try:
+            snapshot = json.loads(context_path(room).read_text())
+            session = snapshot["session"]
+            used, window = snapshot["used_tokens"], snapshot["window_tokens"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, {}
+        if type(used) is not int or used < 0 or type(window) is not int or window <= 0:
+            return None, {}
+        if state is not None:
+            binding = state.data["rooms"].get(room, {})
+            if binding.get("session_id") != session or not binding.get("ready"):
+                return None, {}
+        # Managed execution caches belong to individual messages, not the room.
+        return session, {"used_tokens": used, "window_tokens": window,
+                         "read_only": state is None or snapshot.get("read_only") is not False}
+
+    def compact(room, session):
+        if state is None or state.data["rooms"][room]["session_id"] != session:
+            raise RuntimeError("DSH room session changed")
+        result = run_dsh("context-maintenance", workspace, 300, session_id=session,
+                         resume=True, event_id="context", attempt=1, room_id=room, compact=True)
+        if result != "COMPACTED":
+            raise RuntimeError("DSH did not confirm compaction")
+        sync_sessions(worker_name)
+
+    return RoomContextControl(read, compact)
+
+
+def serve_health(client, control) -> None:
     port = int(os.getenv("AGENTTEAMS_CONSOLE_PORT", "8088"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    handler = HealthHandler
+    if control:
+        from chat_context_http import context_handler
+        handler = context_handler(HealthHandler, lambda: client.token, control.request)
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     server.timeout = 1
     while not STOP.is_set():
         server.handle_request()
@@ -1639,12 +1708,13 @@ def main() -> int:
     client = MatrixClient(homeserver, token)
     timeout_value = os.getenv("AGENTTEAMS_DSH_TASK_TIMEOUT_SECONDS")
     timeout_seconds = int(timeout_value) if timeout_value else None
-    threading.Thread(target=serve_health, name="health", daemon=True).start()
-    if enabled():
+    state_path = runtime_path.parent / "matrix-bridge-state.json"
+    state = None if enabled() else BridgeState.load(state_path)
+    context = context_control(state, workspace, worker_name)
+    threading.Thread(target=serve_health, args=(client, context), name="health", daemon=True).start()
+    if state is None:
         return run_managed_worker(client, worker_name, runtime_path, workspace,
             timeout_seconds, own_user_id, STOP)
-    state_path = runtime_path.parent / "matrix-bridge-state.json"
-    state = BridgeState.load(state_path)
     from agentteams_receipts import Receipts
     manager_receipts = (Receipts(workspace.parent)
                         if runtime_section(runtime_path, "member").get("role") == "manager" else None)
@@ -1739,22 +1809,23 @@ def main() -> int:
                             push_runtime_state(worker_name, state_path)
                         if direct:
                             execution_status(client, event, "running")
-                        answer = run_dsh(
-                            task,
-                            workspace,
-                            timeout_seconds,
-                            session_id=session_id,
-                            resume=resume,
-                            event_id=event["event_id"],
-                            attempt=attempts,
-                            poll_control=(lambda steer: poll_direct_control(client, since, event, state, own_user_id, room_types, agent_user_ids, allowed_senders, media_steer(steer, client, event["room_id"], workspace))) if direct else None,
-                            room_id=event["room_id"],
-                            sender=event["sender"],
-                            source_event_ids=state.data["events"][event["event_id"]].get("direct_input_ids", [event["event_id"]]),
-                            protocol_meta=event.get("_task_protocol_meta") or {"otel_carrier": event.get("otel_carrier", {})},
-                        )
-                        sync_sessions(worker_name)
-                        state.mark_session_ready(event.get("coordination_session", event["room_id"]))
+                        with context.turn(event["room_id"]) if context and not event.get("coordination_session") else nullcontext():
+                            answer = run_dsh(
+                                task,
+                                workspace,
+                                timeout_seconds,
+                                session_id=session_id,
+                                resume=resume,
+                                event_id=event["event_id"],
+                                attempt=attempts,
+                                poll_control=(lambda steer: poll_direct_control(client, since, event, state, own_user_id, room_types, agent_user_ids, allowed_senders, media_steer(steer, client, event["room_id"], workspace))) if direct else None,
+                                room_id=event["room_id"],
+                                sender=event["sender"],
+                                source_event_ids=state.data["events"][event["event_id"]].get("direct_input_ids", [event["event_id"]]),
+                                protocol_meta=event.get("_task_protocol_meta") or {"otel_carrier": event.get("otel_carrier", {})},
+                            )
+                            sync_sessions(worker_name)
+                            state.mark_session_ready(event.get("coordination_session", event["room_id"]))
                         transactions = changed_outbox_transactions(workspace, outbox_before, event["room_id"], event["event_id"])
                         output_paths = list(transactions)
                         sync_output_paths(worker_name, workspace, output_paths)

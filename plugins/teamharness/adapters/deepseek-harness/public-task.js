@@ -211,7 +211,7 @@ export async function installPublicTask(agentCtx, state) {
       state.context.planning ? '先规划节点。调用 plan 时用中文填写 overview，向任务房间说明任务目标、验收标准、节点分工及交付物。' : '',
       modelContext ? JSON.stringify(modelContext) : '',
       state.context.roster ? '[Registered public team identities]\n' + JSON.stringify(state.context.roster) : '',
-      '[Task input references]\n' + JSON.stringify(state.context.sources), ...receipts.values()].filter(Boolean).join('\n\n') })
+      ...receipts.values()].filter(Boolean).join('\n\n') })
   const definition = { name: TASK, description: schema.description, parameters: schema.inputSchema,
     output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(arguments_, execution) {

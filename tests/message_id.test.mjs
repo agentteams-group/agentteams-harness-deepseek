@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { matrixEventMessageId } from '../plugins/teamharness/adapters/deepseek-harness/message-id.js'
+import { creationHint, matrixEventMessageId } from '../plugins/teamharness/adapters/deepseek-harness/message-id.js'
 import { executeAttempt, executeTaskAttempt } from '../plugins/teamharness/adapters/deepseek-harness/turn.js'
 
 
@@ -89,4 +89,17 @@ test('ordinary turns and an unverified execution never get an output-limit conti
   const options = { getEvents: () => events, id: 'original' }
   assert.equal((await executeTaskAttempt(options)).reason.kind, 'max-tokens')
   await assert.rejects(executeTaskAttempt(options, () => { throw new Error('unverified effect') }), /unverified effect/)
+})
+
+
+test('creation metadata is confined to the current turn and single inputs are auto-bound', () => {
+  const first = { inputId: 'first-ref', eventId: '$one', userId: '@me' }
+  const second = { inputId: 'second-ref', eventId: '$two', userId: '@me' }
+  const single = creationHint({ role: 'leader', sources: [first] })
+  assert.match(single, /Omit inputId/)
+  assert.doesNotMatch(single, /first-ref/)
+  const multiple = creationHint({ role: 'manager', sources: [first, second] })
+  assert.match(multiple, /first-ref.*second-ref/)
+  assert.doesNotMatch(multiple, /@me/)
+  assert.equal(creationHint({ role: 'worker', sources: [first] }), '')
 })

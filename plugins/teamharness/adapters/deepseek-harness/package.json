@@ -13,6 +13,7 @@
   },
   "files": [
     "context.js",
+    "context-usage.js",
     "live-probe.js",
     "message-id.js",
     "managed-native.js",

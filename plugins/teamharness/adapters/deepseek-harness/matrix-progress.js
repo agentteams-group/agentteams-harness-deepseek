@@ -109,7 +109,18 @@ export class MatrixProgress {
   }
 
   async publish({ type, data }, segment) {
-    if (type === 'turn/end') {
+    if (type === 'compaction/start' || type === 'compaction/end') {
+      const id = 'context:' + data.compactionId
+      const call = this.calls.get(id)
+      const block = { type: 'tool_call', tool_name: 'context_compaction', tool_call_id: id,
+        arguments: {}, started_at: call?.block.started_at ?? Date.now(), status: 'running' }
+      if (type === 'compaction/end') {
+        block.status = data.error ? 'failed' : 'succeeded'
+        block.finished_at = Date.now()
+      }
+      const receipt = await this.send(block, call?.eventId, call ? call.segment : segment)
+      this.calls.set(id, { block, eventId: call?.eventId ?? receipt.event_id, segment })
+    } else if (type === 'turn/end') {
       const kind = data.reason?.kind === 'completed' ? 'quiet' : data.reason?.kind === 'error' ? 'failed' : 'cancelled'
       await this.finish(kind, segment)
     } else if (type === 'assistant/chunk' && data.chunk?.type === 'reasoning-delta' && data.chunk.text) {
