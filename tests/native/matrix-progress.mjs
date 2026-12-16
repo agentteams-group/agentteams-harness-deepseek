@@ -5,6 +5,27 @@ import { SessionStore } from '@deepseek-ai/dsh-session'
 const { installMatrixInteractions } = await import(process.env.AGENTTEAMS_INTERACTIONS_MODULE
   ?? new URL('../../plugins/teamharness/adapters/deepseek-harness/matrix-interactions.js', import.meta.url).href)
 
+test('native delegation exposes the display label on its progress row', async () => {
+  const ctx = new Context()
+  await ctx.plugin(SessionStore).await()
+  const sent = []
+  const transport = installMatrixInteractions(ctx, {url:'http://matrix.test', token:'test', room:'!task', sender:'@owner',
+    request: async (_url, options) => {
+      if (options.method === 'GET') return Response.json({errcode:'M_NOT_FOUND'}, {status:404})
+      sent.push(JSON.parse(options.body))
+      return Response.json({event_id:'$child'})
+    }})
+  const session = ctx.sessions.create('child-progress', {meta:{cwd:'/tmp'}})
+  transport.bindProgress(session, 'child-run')
+  session.append('tool/call', {turn:1,step:1,callId:'child',name:'subagent',
+    arguments:JSON.stringify({description:'扫描目录',prompt:'较长任务说明'})})
+  await transport.flush()
+  const block = sent[0]['org.agentteams.run'].blocks[0]
+  assert.equal(block.subagent_action, 'spawn_agent')
+  assert.equal(block.subagent_target, '扫描目录')
+  await ctx.registry.delete(SessionStore)
+})
+
 test('native session tool events publish exact IDs, arguments, results and edits without entering model input', async () => {
   const ctx = new Context()
   await ctx.plugin(SessionStore).await()

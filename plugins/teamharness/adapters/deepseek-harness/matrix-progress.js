@@ -158,6 +158,10 @@ export class MatrixProgress {
       const block = { type: 'tool_call', tool_name: data.name, tool_call_id: data.callId,
         arguments: this.bounded(args && typeof args === 'object' && !Array.isArray(args) ? args : { value: args }),
         status: 'running', started_at: Date.now() }
+      if (['subagent', 'fork'].includes(data.name) && typeof args?.description === 'string') {
+        block.subagent_action = 'spawn_agent'
+        block.subagent_target = this.safe(args.description).trim().split('\n', 1)[0].slice(0, 160)
+      }
       const receipt = await this.send(block, undefined, segment)
       this.calls.set(data.callId, { block, eventId: receipt.event_id, segment })
     } else if (type === 'tool/result') {
