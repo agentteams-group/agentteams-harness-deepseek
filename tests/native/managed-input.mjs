@@ -27,13 +27,13 @@ test('native DSH appends a late source without inference and proves disk readbac
     const actions = []
     await commitMatrixSource(session, row, persistence, 'key', input, (action, fields) => {
       actions.push(action)
-      if (action.endsWith('.get')) return {input}
-      if (action.endsWith('.commit')) {
+      if (action.endsWith('.ensure')) {
+        assert.deepEqual(fields.expected, input)
         assert.equal(fields.native_ref, 'session-task-fixture/matrix-late')
         assert.match(fields.native_digest, /^[a-f0-9]{64}$/)
       }
     })
-    assert.deepEqual(actions, ['matrix.native.get','matrix.native.current','matrix.native.commit'])
+    assert.deepEqual(actions, ['matrix.native.ensure'])
     assert.equal(session.events.filter(event => event.type === 'turn/start').length, 0)
     const file = persistence.locate((await persistence.loadStored(session.id)).meta).path
     await rm(file)

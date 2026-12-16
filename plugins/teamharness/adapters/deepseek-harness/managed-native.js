@@ -21,12 +21,11 @@ export async function commitMatrixSource(session, event, persistence, eventKey, 
   if (physical?.meta.id !== session.id || row?.type !== 'user/message' || !isDeepStrictEqual(row.data, event.data)) {
     throw new Error('Missing matching physical DSH user message')
   }
-  const snapshot = rpc('matrix.native.get', { event_key: eventKey })
-  if (expected.room_id !== snapshot.input.room_id || expected.event_id !== snapshot.input.event_id ||
-      !isDeepStrictEqual(expected.input, snapshot.input.input)) throw new Error('Matrix source changed during native persistence')
-  const fields = { snapshot, native_ref: session.id + '/' + row.data.id,
-    native_digest: createHash('sha256').update(JSON.stringify(row.data)).digest('hex') }
-  if (!rpc('matrix.native.current', fields)) rpc('matrix.native.commit', { event_key: eventKey, ...fields })
+  rpc('matrix.native.ensure', {
+    event_key: eventKey, expected: {room_id: expected.room_id, event_id: expected.event_id, input: expected.input},
+    native_ref: session.id + '/' + row.data.id,
+    native_digest: createHash('sha256').update(JSON.stringify(row.data)).digest('hex'),
+  })
 }
 
 export function checkExecution(identity, rpc = recoveryCall) {

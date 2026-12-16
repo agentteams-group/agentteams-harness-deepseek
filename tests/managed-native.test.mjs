@@ -87,13 +87,12 @@ test('missing or different durable user input prevents native commit', async () 
   let saved, commits = 0
   const input = {room_id:'!r',event_id:'$e',input:{sender:'@a',content:{body:'hello'}}}
   const rpc = (action, fields) => {
-    if (action === 'matrix.native.get') return { input, current:false }
-    if (action === 'matrix.native.current') return false
-    if (action === 'matrix.native.commit') {
-      assert.match(fields.native_digest, /^[a-f0-9]{64}$/)
-      assert.ok(fields.native_ref.includes('input'))
-      commits++
-    }
+    assert.equal(action, 'matrix.native.ensure')
+    assert.deepEqual(fields.expected, input)
+    assert.equal(fields.event_key, 'key')
+    assert.match(fields.native_digest, /^[a-f0-9]{64}$/)
+    assert.ok(fields.native_ref.includes('input'))
+    commits++
   }
   const commit = () => commitMatrixSource({ id:'s' }, row, {loadStored: async () => saved}, 'key', input, rpc)
   await assert.rejects(commit(), /physical/)
