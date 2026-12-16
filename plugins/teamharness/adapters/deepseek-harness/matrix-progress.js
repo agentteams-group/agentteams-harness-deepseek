@@ -15,7 +15,8 @@ export class MatrixProgress {
     this.calls = new Map()
     this.supplementId = undefined
     this.supplements = new Set()
-    this.queue = Promise.resolve()
+    this.thinkingQueue = Promise.resolve()
+    this.toolQueue = Promise.resolve()
     this.secrets = [transport.token, ...Object.entries(process.env)
       .filter(([key]) => /(?:TOKEN|PASSWORD|API_KEY|SECRET)$/.test(key)).map(([, value]) => value)]
       .filter(value => typeof value === 'string' && value.length >= 8)
@@ -44,10 +45,18 @@ export class MatrixProgress {
     return bytes.length > 4096 ? { preview: bytes.subarray(0, 4093).toString('utf8').replace(/\uFFFD$/, '') + '…', truncated: true } : safe
   }
 
+  get queue() {
+    return Promise.all([this.thinkingQueue, this.toolQueue])
+  }
+
   observe(session, event) {
     if (session !== this.session) return
     const segment = this.supplementId
-    this.queue = this.queue.then(() => this.publish(event, segment)).catch(error => {
+    if (!['assistant/chunk', 'assistant/message', 'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'turn/end'].includes(event.type)) return
+    if (event.type === 'assistant/chunk' && event.data.chunk?.type !== 'reasoning-delta') return
+    const lane = event.type.startsWith('assistant/') ? 'thinkingQueue' : 'toolQueue'
+    const pending = event.type === 'turn/end' ? this.queue : this[lane]
+    this[lane] = pending.then(() => this.publish(event, segment)).catch(error => {
       console.error('Matrix native progress delivery failed:', error.message)
     })
   }

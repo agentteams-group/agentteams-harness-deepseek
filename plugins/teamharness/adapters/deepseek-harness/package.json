@@ -29,6 +29,8 @@
     "matrix-interactions.js",
     "matrix-progress.js",
     "turn.js",
+    "turn-bridge.js",
+    "turn-bridge.py",
     "cordis.patch.yml",
     "mcp-policy.js",
     "configured-mcp.js"

@@ -46,5 +46,5 @@ export async function executeAttempt({ getEvents, id, firstSeq, eventId, followu
 export async function executeTaskAttempt(options, resumeOutputLimit) {
   const outcome = await executeAttempt(options)
   if (outcome.reason?.kind !== 'max-tokens' || !resumeOutputLimit) return outcome
-  return executeAttempt(resumeOutputLimit())
+  return executeAttempt(await resumeOutputLimit())
 }

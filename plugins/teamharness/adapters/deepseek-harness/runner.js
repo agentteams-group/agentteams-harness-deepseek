@@ -17,8 +17,9 @@ import { checkpointInput } from './session-receipt.js'
 import { installMatrixInteractions } from './matrix-interactions.js'
 import { runtimeRecord } from './runtime-logging.js'
 import { checkExecution, commitMatrixSource, installExecutionGuard, recoveryCall } from './managed-native.js'
-import { appendConfirmedHandoffs, bindNativeTaskHistory, installPublicTask, preparePublicTask } from './public-task.js'
-import { NativeTrace } from './native-trace.js'
+import { appendConfirmedHandoffs, bindNativeTaskHistory, installPublicTask, nativeCall, preparePublicTask } from './public-task.js'
+import { TurnBridge } from './turn-bridge.js'
+import { NativeTrace, traceCarrier } from './native-trace.js'
 import { captureContext, compactContext } from './context-usage.js'
 import { progressRunId } from './matrix-progress.js'
 
@@ -79,10 +80,11 @@ async function openAgent(ctx, sessionId, resume, selection, publicTask) {
   return agents.create({ ...options, sessionId, meta: { cwd } })
 }
 
-async function run(ctx, config, io) {
+async function run(ctx, config, io, bridge) {
   await ctx.get('loader')?.await()
   const runtimePath = process.env.TEAMHARNESS_RUNTIME_CONFIG
-  const approvalMode = recoveryCall('approval_mode', {})
+  const rpc = bridge ? bridge.rpc.bind(bridge) : recoveryCall
+  const approvalMode = await rpc('approval_mode', {})
   if (runtimePath) await installConfiguredMcp(ctx, parse(readFileSync(runtimePath, 'utf8')))
   const defaultModel = ctx.get('agentDefaultModel')
   const sessions = ctx.get('sessions')
@@ -148,7 +150,10 @@ async function run(ctx, config, io) {
     } : {}) } })
   await trace.start()
   try {
-    const publicTask = process.env.TEAMHARNESS_DSH_ATTACH_ONLY === 'true' ? undefined : await trace.run(() => preparePublicTask(frame))
+    const contextCall = (payload, signal) =>
+      bridge && !signal && ['sources', 'room_context', 'schema'].includes(payload.operation)
+        ? bridge.context(payload, traceCarrier()) : nativeCall(payload, signal)
+    const publicTask = process.env.TEAMHARNESS_DSH_ATTACH_ONLY === 'true' ? undefined : await trace.run(() => preparePublicTask(frame, contextCall))
     if (publicTask?.context.execution) {
       process.env.AGENTTEAMS_MCP_SCRATCH_DIRECTORY = publicTask.context.context.scratchDirectory
     } else {
@@ -192,8 +197,8 @@ async function run(ctx, config, io) {
 
     const sourceKey = process.env.TEAMHARNESS_MATRIX_SOURCE_KEY
     if (identity && sourceKey) {
-      const source = recoveryCall('matrix.native.get', { event_key: sourceKey }).input
-      const current = checkExecution(identity)
+      const source = (await rpc('matrix.native.get', { event_key: sourceKey })).input
+      const current = await checkExecution(identity, rpc)
       if (identity.event_key ? identity.event_key !== sourceKey :
           source.work?.task_id !== identity.task_id || source.work?.team_id !== identity.team_id ||
           source.room_id !== current.task.room_id) throw new Error('Matrix source belongs to a different execution')
@@ -210,7 +215,7 @@ async function run(ctx, config, io) {
         id: native.id, eventId: source.event_id, roomId: source.room_id, workspace: process.env.HOME,
         flush: async session => {
           await sessions.flush(session)
-          await commitMatrixSource(session, row, ctx.get('sessionPersistence'), sourceKey, source)
+          await commitMatrixSource(session, row, ctx.get('sessionPersistence'), sourceKey, source, rpc)
         },
       })
       if (process.env.TEAMHARNESS_DSH_ATTACH_ONLY === 'true') {
@@ -238,7 +243,7 @@ async function run(ctx, config, io) {
       sourceEventIds: JSON.parse(process.env.TEAMHARNESS_SESSION_SOURCE_EVENT_IDS || '[]'),
     }
     let receiptCheckpoint = Promise.resolve()
-    if (identity) installExecutionGuard(ctx, agent, identity, () => receiptCheckpoint, recoveryCall,
+    if (identity) installExecutionGuard(ctx, agent, identity, () => receiptCheckpoint, rpc,
       execution => Boolean(publicTask?.nativeExecute) && ctx.get('tools').get(execution.name, agent)?.execute === publicTask.nativeExecute,
       execution => isManagedMcpTool(ctx.get('tools').get(execution.name, agent)),
       validateJsonSchemaValue)
@@ -264,7 +269,7 @@ async function run(ctx, config, io) {
         const inputId = messageId(request.event_id, 1)
         const physical = await flushInput(agent.session, inputId, true)
         if (prepared) {
-          await commitMatrixSource(agent.session, prepared.row, ctx.get('sessionPersistence'), request.source_key, prepared.source)
+          await commitMatrixSource(agent.session, prepared.row, ctx.get('sessionPersistence'), request.source_key, prepared.source, rpc)
         }
         if (request.execution_control?.action === 'steer') {
           await checkpointInput(agent.session, physical, {
@@ -275,7 +280,7 @@ async function run(ctx, config, io) {
       },
       beforeSteer: async request => {
         if (!request.source_key) return
-        const source = recoveryCall('matrix.native.get', { event_key: request.source_key }).input
+        const source = (await rpc('matrix.native.get', { event_key: request.source_key })).input
         const groupControl = source.intent === 'control' && source.input.type === 'com.agentteams.group_control'
         if (source.room_id !== process.env.TEAMHARNESS_MATRIX_ROOM_ID ||
             // Task supplements arrive through the private bridge socket after
@@ -290,7 +295,7 @@ async function run(ctx, config, io) {
         const row = agent.session.events.find(event => event.type === 'user/message' && event.data.id === native.id)
         await sessions.flush(agent.session)
         if (groupControl) return { row, source }
-        await commitMatrixSource(agent.session, row, ctx.get('sessionPersistence'), request.source_key, source)
+        await commitMatrixSource(agent.session, row, ctx.get('sessionPersistence'), request.source_key, source, rpc)
       },
     })
     let outcome
@@ -305,9 +310,9 @@ async function run(ctx, config, io) {
         flush: () => sessions.flush(agent.session),
       })
       const input = creationHint(publicTask?.context) + (frame?.meta.event_id?.startsWith('$') ? `[Message ${frame.meta.event_id}]\n` : '') + config.task
-      const resumeOutputLimit = identity?.task_id && publicTask?.context.execution ? () => {
+      const resumeOutputLimit = identity?.task_id && publicTask?.context.execution ? async () => {
         // Checks the same task/owner and rejects any unverified tool effect.
-        checkExecution(identity)
+        await checkExecution(identity, rpc)
         return segment(
           'The preceding segment reached the model output limit. Continue from the verified tool results and files you already saved. Do only the next unfinished step, using short tool calls. Write the remaining work into task files and submit a concise handoff through the Task tool when complete.',
           messageId('task-output-continuation:' + id, 1),
@@ -347,7 +352,9 @@ export function apply(ctx, config) {
     throw new Error('agentteams-headless-runner: ctx.appExit is required')
   }
   const io = { stdout: process.stdout, stderr: process.stderr, exit }
-  void run(ctx, config, io).catch((error) => {
+  const bridge = JSON.parse(process.env.TEAMHARNESS_EXECUTION_IDENTITY || 'null')?.event_key
+    ? new TurnBridge() : undefined
+  void run(ctx, config, io, bridge).finally(() => bridge?.close()).catch((error) => {
     io.stderr.write(`dsh: ${error instanceof Error ? error.message : String(error)}\n`)
     io.exit(error?.code === 'AGENTTEAMS_SESSION_MISSING' ? 75 : 1)
   })

@@ -21,16 +21,16 @@ export async function commitMatrixSource(session, event, persistence, eventKey, 
   if (physical?.meta.id !== session.id || row?.type !== 'user/message' || !isDeepStrictEqual(row.data, event.data)) {
     throw new Error('Missing matching physical DSH user message')
   }
-  rpc('matrix.native.ensure', {
+  await rpc('matrix.native.ensure', {
     event_key: eventKey, expected: {room_id: expected.room_id, event_id: expected.event_id, input: expected.input},
     native_ref: session.id + '/' + row.data.id,
     native_digest: createHash('sha256').update(JSON.stringify(row.data)).digest('hex'),
   })
 }
 
-export function checkExecution(identity, rpc = recoveryCall) {
+export async function checkExecution(identity, rpc = recoveryCall) {
   const message = Boolean(identity.event_key)
-  const result = rpc(message ? 'matrix.message.current' : 'admit_tools', { identity })
+  const result = await rpc(message ? 'matrix.message.current' : 'admit_tools', { identity })
   if (!message && (result.task.execution.state !== 'active' || result.task.execution.runtime !== 'deepseek-harness')) {
     throw new Error('Task execution lost ownership')
   }
@@ -77,7 +77,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
   ctx.on('agent/request', async (_request, next) => {
     if (receiptFailure) throw receiptFailure
     await beforeRequest()
-    checkExecution(identity, rpc)
+    await checkExecution(identity, rpc)
     return next()
   })
   // DSH can schedule independent tools concurrently. The shared execution has
@@ -99,7 +99,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     const run = queue.then(async () => {
       if (receiptFailure) throw receiptFailure
       await beforeRequest()
-      if (!message) checkExecution(identity, rpc)
+      if (!message) await checkExecution(identity, rpc)
       if (isCanonicalTask(execution)) return next()
       const rejection = rejectedArguments(execution)
       if (rejection) return rejection
@@ -118,7 +118,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
         && ['workspace-write', 'danger-full-access'].includes(requestedMode)
         && typeof call.arguments?.justification === 'string' && currentMode
       if (sandboxRequest) call.pre_effect_error_codes = [...(call.pre_effect_error_codes ?? []), 'SANDBOX_ESCALATION_REJECTED']
-      const operation_id = rpc(message ? 'matrix.message.begin_tools' : 'begin_tools', { identity, calls: [call] })
+      const operation_id = await rpc(message ? 'matrix.message.begin_tools' : 'begin_tools', { identity, calls: [call] })
       active = execution.rootCallId || call.id
       uncertain = false
       try {
@@ -157,7 +157,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
         if (mcpFailure || fileFailure || readFailure) receipt.status = 'error'
         if (refused) Object.assign(receipt, { status: 'error', effect: 'none', error_code: code })
         try {
-          rpc(message ? 'matrix.message.finish_tools' : 'finish_tools', { identity, operation_id, results: [receipt] })
+          await rpc(message ? 'matrix.message.finish_tools' : 'finish_tools', { identity, operation_id, results: [receipt] })
         } catch (error) {
           // Let DSH persist the real tool/result before stopping the turn.
           // A receipt failure must neither replace that evidence nor permit

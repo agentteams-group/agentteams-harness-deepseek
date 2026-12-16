@@ -284,3 +284,20 @@ test('registered tool schemas reject invalid input without reserving or effectin
   assert.deepEqual(executed,['edit-local'])
   assert.deepEqual(actions,['matrix.message.begin_tools','matrix.message.finish_tools'])
 })
+
+test('async recovery never starts a tool before admission or continues after a lost receipt', async () => {
+  const handlers = {}, agent = {}, steps = []
+  const rpc = async action => {
+    await new Promise(resolve => setImmediate(resolve))
+    steps.push(action)
+    if (action.endsWith('finish_tools')) throw new Error('lost receipt')
+    return 'reservation'
+  }
+  installExecutionGuard({on:(name, fn) => {handlers[name] = fn}}, agent, {event_key:'key'}, async () => {}, rpc)
+  await handlers['tools/execute']({agent, callId:'id', name:'external', arguments:{}}, async () => {
+    steps.push('effect')
+    return {content:[]}
+  })
+  assert.deepEqual(steps, ['matrix.message.begin_tools','effect','matrix.message.finish_tools'])
+  await assert.rejects(handlers['agent/request']({}, async () => assert.fail('must not infer')), /lost receipt/)
+})

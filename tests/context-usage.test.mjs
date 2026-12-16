@@ -37,3 +37,23 @@ test('compaction events edit the same process card without source context', asyn
   assert.equal(observed[1].previous,'$first')
   assert(!JSON.stringify(observed).includes('secret'))
 })
+
+test('a pending thinking edit does not delay the tool card, results still edit it before closure', async () => {
+  const session = {}, progress = new MatrixProgress({token:'test'}, session, 'run', false)
+  const sent = []
+  const slow = Promise.withResolvers()
+  progress.send = async (block, previous) => {
+    if (block.type === 'thinking') await slow.promise
+    sent.push([block.status || block.type, previous])
+    return {event_id:'$card'}
+  }
+  progress.observe(session,{type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'summary'}]}}})
+  progress.observe(session,{type:'tool/call',data:{callId:'1',name:'bash',arguments:'{}'}})
+  progress.observe(session,{type:'tool/result',data:{message:{content:[{toolCallId:'1',type:'tool-result',content:[]}]}}})
+  progress.observe(session,{type:'turn/end',data:{reason:{kind:'completed'}}})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(sent,[['running',undefined],['succeeded','$card']])
+  slow.resolve()
+  await progress.queue
+  assert.deepEqual(sent.slice(2).map(row => row[0]), ['thinking','error'])
+})
