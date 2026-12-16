@@ -385,6 +385,7 @@ class ManagedMatrixTest(unittest.TestCase):
                     raise RecoveryUnavailable("unreadable object fixture")
                 return {**self.event, "intent": stored_intent}
             self.matrix.recovery.request.side_effect = load_retained
+            self.matrix.read_batch.return_value = {}  # Legacy snapshot without batch support.
             self.matrix.pending.side_effect = lambda snapshot, **kw: WorkerMatrix.pending(self.matrix, snapshot, **kw)
         def receiver(matrix, client, own, classify, observe, *, event_types, leader_intake):
             self.assertEqual(event_types, ("m.room.message", "org.agentteams.coordination"))
