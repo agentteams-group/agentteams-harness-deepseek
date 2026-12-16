@@ -49,7 +49,7 @@ test('native session tool events publish exact IDs, arguments, results and edits
     assert.deepEqual(content['m.mentions'], {user_ids: []})
     assert.ok(!JSON.stringify(outer).includes('private-matrix-token'))
   }
-  assert.equal(blocks[5].kind, 'quiet')
+  assert.deepEqual(blocks[5], {type: 'end', kind: 'quiet', title: '已处理'})
   transport.bindProgress(session, 'deepseek:task:two:1', true)
   session.append('turn/end', {turn: 2, reason: {kind: 'completed'}})
   await transport.flush()
@@ -58,6 +58,13 @@ test('native session tool events publish exact IDs, arguments, results and edits
   session.append('turn/end', {turn: 3, reason: {kind: 'error'}})
   await transport.flush()
   assert.equal(sent.at(-1)['org.agentteams.run'].blocks[0].kind, 'failed')
+  transport.bindProgress(session, 'deepseek:message:four')
+  session.append('assistant/message', {turn: 4, step: 1, message: {role: 'assistant', content: [
+    {type: 'text', text: '已回复'},
+  ]}}, {surfaceOp: 'append'})
+  session.append('turn/end', {turn: 4, reason: {kind: 'completed'}})
+  await transport.flush()
+  assert.deepEqual(sent.at(-1)['org.agentteams.run'].blocks[0], {type: 'end', kind: 'completed', title: '已完成'})
   assert.ok(!session.events.some(event => event.data?.['org.agentteams.run']))
   await ctx.registry.delete(SessionStore)
 })

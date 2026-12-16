@@ -113,7 +113,7 @@ export class MatrixProgress {
   async finish(kind, segment = this.supplementId) {
     if (this.closed) return
     await this.finishReasoning()
-    await this.send({ type: 'error', kind, title: { quiet: '已处理', failed: '执行失败', cancelled: '已停止' }[kind] }, undefined, segment)
+    await this.send({ type: 'end', kind, title: { completed: '已完成', quiet: '已处理', failed: '执行失败', cancelled: '已停止' }[kind] }, undefined, segment)
     this.closed = true
   }
 
@@ -130,7 +130,8 @@ export class MatrixProgress {
       const receipt = await this.send(block, call?.eventId, call ? call.segment : segment)
       this.calls.set(id, { block, eventId: call?.eventId ?? receipt.event_id, segment })
     } else if (type === 'turn/end') {
-      const kind = data.reason?.kind === 'completed' ? 'quiet' : data.reason?.kind === 'error' ? 'failed' : 'cancelled'
+      const success = this.replied ? 'completed' : 'quiet'
+      const kind = data.reason?.kind === 'completed' ? success : data.reason?.kind === 'error' ? 'failed' : 'cancelled'
       await this.finish(kind, segment)
     } else if (type === 'assistant/chunk' && data.chunk?.type === 'reasoning-delta' && data.chunk.text) {
       if (this.reasoning && (data.turn !== this.reasoning.turn || data.step !== this.reasoning.step)) {
@@ -145,7 +146,10 @@ export class MatrixProgress {
         stream.eventId, stream.segment)
       stream.eventId ??= receipt.event_id
     } else if (type === 'assistant/message') {
-      const summary = (data.message?.content ?? []).filter(block => block.type === 'reasoning' && block.text)
+      const content = data.message?.content ?? []
+      const text = content.filter(block => block.type === 'text').map(block => block.text).join('').trim()
+      this.replied = Boolean(text && text !== 'NO_REPLY')
+      const summary = content.filter(block => block.type === 'reasoning' && block.text)
         .map(block => block.text).join('\n\n')
       await this.finishReasoning(summary, segment)
     } else if (type === 'tool/call' && !this.calls.has(data.callId)) {
