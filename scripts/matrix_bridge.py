@@ -1356,34 +1356,40 @@ def serve_health(client, control) -> None:
     server.server_close()
 
 
-def managed_rooms(client, payload, rooms, own, transport):
-    """Discover authorized direct conversations in addition to projected rooms."""
+def admits_sender(transport, sender, personal):
     dm = transport.get("dm") or {}
-    allowed = set(dm.get("allowFrom") or [])
+    policy = dm.get("policy") if personal else transport.get("groupPolicy")
+    allowed = set((dm.get("allowFrom") if personal else transport.get("groupAllowFrom")) or [])
+    return policy != "disabled" and (policy == "open" or sender in allowed or "*" in allowed)
 
-    def admits(sender, personal=True):
-        policy = dm.get("policy") if personal else transport.get("groupPolicy")
-        senders = allowed if personal else set(transport.get("groupAllowFrom") or [])
-        return policy != "disabled" and (policy == "open" or sender in senders or "*" in senders)
 
+def joined_rooms(client, payload, rooms, own, transport):
+    """Join eligible invitations and check current membership."""
     for room, invite in payload.get("rooms", {}).get("invite", {}).items():
         direct = any(event.get("type") == "m.room.member" and event.get("state_key") == own
             and event.get("content", {}).get("membership") == "invite"
-            and admits(event.get("sender"), event.get("content", {}).get("is_direct") is True)
+            and admits_sender(transport, event.get("sender"), event.get("content", {}).get("is_direct") is True)
             for event in invite.get("invite_state", {}).get("events", []))
         if room in rooms or direct:
             client.request("POST", "/_matrix/client/v3/join/" + urllib.parse.quote(room, safe=""), {})
-    actual = client.request("GET", "/_matrix/client/v3/joined_rooms")["joined_rooms"]
+    return set(client.request("GET", "/_matrix/client/v3/joined_rooms")["joined_rooms"])
+
+
+def discover_direct_room(client, room, rooms, own, transport):
+    dm = transport.get("dm") or {}
+    if room in rooms or dm.get("policy") == "disabled":
+        return
+    members = set(client.request("GET", "/_matrix/client/v3/rooms/"
+        + urllib.parse.quote(room, safe="") + "/joined_members").get("joined", {}))
+    if own in members and len(members) == 2 and admits_sender(transport, next(iter(members - {own})), True):
+        rooms[room] = "personal"
+
+
+def managed_rooms(client, payload, rooms, own, transport):
+    actual = joined_rooms(client, payload, rooms, own, transport)
     for room in actual:
-        if room in rooms or dm.get("policy") == "disabled":
-            continue
-        members = set(client.request("GET", "/_matrix/client/v3/rooms/"
-            + urllib.parse.quote(room, safe="") + "/joined_members").get("joined", {}))
-        if own in members and len(members) == 2 and admits(next(iter(members - {own}))):
-            rooms[room] = "personal"
-    # Unknown joined rooms admit only receipt-verified coordination controls;
-    # ordinary chat still requires a configured or verified direct room.
-    return set(actual)
+        discover_direct_room(client, room, rooms, own, transport)
+    return actual
 
 
 def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, stop):
@@ -1412,14 +1418,25 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         if prompt_room:
             prompt_inputs.observe(since, payload, prompt_room)
 
+    checked = set()
+
     def observe(payload):
+        checked.clear()
         joined.clear()
-        joined.update(managed_rooms(client, payload, rooms, own, transport))
-        from task_coordination import include_task_rooms
-        include_task_rooms(rooms, joined)
+        joined.update(joined_rooms(client, payload, rooms, own, transport))
         return joined
 
+    def resolve_room(room):
+        # Resolve unprojected rooms once per sync, only for live, backfill or pending work.
+        if room in rooms or room in checked or room not in joined:
+            return
+        from task_coordination import include_task_rooms
+        discover_direct_room(client, room, rooms, own, transport)
+        include_task_rooms(rooms, {room})
+        checked.add(room)
+
     def classify(room, raw):
+        resolve_room(room)
         source = {"room_id": room, "event_id": raw["event_id"], "input": raw}
         native = managed_matrix_event(source, rooms, own, agents, transport)
         return native[:2] if native else None
@@ -1451,6 +1468,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     continue
                 if row["event_id"] in reconciled_controls:
                     continue
+                resolve_room(room)
                 receiver.require_room(room)
                 parsed = managed_matrix_event(row, rooms, own, agents, transport)
                 if parsed is None:

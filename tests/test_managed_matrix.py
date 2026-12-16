@@ -373,7 +373,7 @@ class ManagedMatrixTest(unittest.TestCase):
         stop, order = threading.Event(), []
         rec = Mock(process="p")
         rec.discover.side_effect = lambda: order.append("discover") or {"tasks":[]}
-        self.client.request.return_value = {"joined_rooms": ["!dm", "!unwatched"]}
+        self.client.request.return_value = {"joined_rooms": ["!dm", "!unwatched", "!idle"]}
         self.matrix.pending.return_value = [{**self.event, "intent":stored_intent}]
         retained_reads = []
         if missing_retained_input:
@@ -393,7 +393,7 @@ class ManagedMatrixTest(unittest.TestCase):
                 if "sync" in order:
                     stop.set()
                 order.append("sync")
-                self.assertEqual(observe({"rooms": {}}), {"!dm", "!unwatched"})
+                self.assertEqual(observe({"rooms": {}}), {"!dm", "!unwatched", "!idle"})
                 self.assertEqual(classify("!unwatched", self.event["input"] | {"event_id": "$followup", "content": {"msgtype": "m.text", "body": "@agent status?", "m.mentions": {"user_ids": ["@agent"]}}}), ("message", None))
                 gap = {"gaps": ["g"], "backfill": {"g": {"from_token": "old", "boundary": True}}} if boundary else {}
                 keys = ["missing-key", "key"] if missing_retained_input else ["key"]
@@ -419,7 +419,7 @@ class ManagedMatrixTest(unittest.TestCase):
             if event == "matrix.pending_input_deferred":
                 traced_deferrals.append(fields)
         with patch.dict(os.environ, {"AGENTTEAMS_MATRIX_DOMAIN":"hs"}), patch("task_recovery.Recovery", return_value=rec), \
-                patch("task_coordination.controller_json", return_value={"taskId": "completed-task", "status": "completed"}), \
+                patch("task_coordination.controller_json", return_value={"taskId": "completed-task", "status": "completed"}) as lookup, \
                 patch("worker_matrix_state.WorkerMatrix", return_value=self.matrix), patch("worker_matrix_raw.RawWorkerSync", side_effect=receiver), \
                 patch.object(bridge, "refresh_runtime_config"), patch.object(bridge.subprocess, "run"), \
                 patch("worker_handoff.recovery_scanned", side_effect=lambda: order.append("scanned")), \
@@ -427,6 +427,8 @@ class ManagedMatrixTest(unittest.TestCase):
                 patch.object(bridge, "recover_tasks", side_effect=tasks), patch.object(bridge, "direct_member", return_value=False), \
                 patch.object(bridge, "recover_message", side_effect=handle_message):
             bridge.run_managed_worker(self.client, "agent", runtime, self.workspace, 10, "@agent", stop)
+        self.assertFalse(any("%21idle" in call.args[1] for call in self.client.request.call_args_list))
+        self.assertFalse(any("%21idle" in call.args[0] for call in lookup.call_args_list))
         self.assertEqual(self.matrix.start.call_count, 1 + registration_failures)
         if stored_intent == "control":
             self.assertEqual(order, ["matrix.failed"] * registration_failures + ["discover", "sync", "redelivery", "scanned", "runtime.ready"])
