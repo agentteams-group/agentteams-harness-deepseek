@@ -1491,6 +1491,8 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             except Exception as error:
                 # Keep the durable row pending; an authorization or history failure
                 # in one room must not suppress independent rooms.
+                if row["intent"] == "message":
+                    matrix.message_recovery_failed(matrix_event_key(room, row["event_id"]))
                 trace_event("matrix.pending_input_deferred", room_id=room, error_type=type(error).__name__)
         return sources
 
@@ -1570,6 +1572,8 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             try:
                 target(*args)
             except Exception as error:
+                if target is run_message:
+                    matrix.message_recovery_failed(args[0]["source_key"])
                 trace_event("inference.interrupted", room_id=room, error=str(error)[:1024])
 
         thread = threading.Thread(target=execute)
