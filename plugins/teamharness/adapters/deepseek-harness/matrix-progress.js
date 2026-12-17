@@ -162,7 +162,7 @@ export class MatrixProgress {
       if (['subagent', 'fork'].includes(data.name)) {
         const number = ++this.childCount
         const label = value => typeof value === 'string' ? this.safe(value).trim().split('\n', 1)[0] : ''
-        const name = label(args?.name || args?.agent_name).slice(0, 48) || `子智能体 ${number}`
+        const name = label(args?.name || args?.agent_name).slice(0, 48) || `DeepSeek-${number}`
         const task = label(args?.description || args?.task || args?.prompt).slice(0, 160)
         block.subagent_action = 'spawn_agent'
         block.subagent_target = task

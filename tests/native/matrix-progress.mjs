@@ -22,7 +22,7 @@ test('native delegation exposes the display label on its progress row', async ()
   await transport.flush()
   const block = sent[0]['org.agentteams.run'].blocks[0]
   assert.equal(block.subagents[0].task, '扫描目录')
-  assert.ok(block.subagents[0].name)
+  assert.equal(block.subagents[0].name, 'DeepSeek-1')
   assert.equal(block.subagents[0].status, 'running')
   assert.equal(block.subagent_action, 'spawn_agent')
   assert.equal(block.subagent_target, '扫描目录')
