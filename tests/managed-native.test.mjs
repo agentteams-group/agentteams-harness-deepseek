@@ -2,6 +2,27 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { installExecutionGuard, commitMatrixSource } from '../plugins/teamharness/adapters/deepseek-harness/managed-native.js'
 
+test('only the direct child of a live delegation may infer against its pending operation', async () => {
+  const agent = {session:{header:{id:'parent'}}}, handlers = {}
+  const request = {agent:{session:{header:{origin:'subagent', parentSession:'parent'}}}}
+  let operation = 'op'
+  installExecutionGuard({on:(key, fn) => { handlers[key] = fn }}, agent, {event_key:'source'}, async () => {}, action => {
+    if (action === 'matrix.message.begin_tools') return 'op'
+    if (action === 'matrix.message.owned') return {recovery:'verify',execution:{checkpoint:{operation:{id:operation,state:'started'}}}}
+    if (action !== 'matrix.message.finish_tools') throw Error('not admitted')
+  })
+  const infer = row => handlers['agent/request'](row, async () => 'answer')
+  await handlers['tools/execute']({agent,name:'subagent',callId:'child',arguments:{}}, async () => {
+    assert.equal(await infer(request), 'answer')
+    await assert.rejects(infer({agent}), /not admitted/)
+    await assert.rejects(infer({agent:{session:{header:{origin:'subagent',parentSession:'other'}}}}))
+    operation = 'different'
+    await assert.rejects(infer(request))
+    return {content:[], isError:false}
+  })
+  await assert.rejects(infer(request))
+})
+
 test('a failed receipt commit preserves the native return and fences queued tools and inference', async () => {
   for (const identity of [{event_key:'source'}, {task_id:'task',team_id:'team'}]) {
     const handlers = {}, agent = {}, actions = []

@@ -74,9 +74,25 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     return { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] }
   }
   let receiptFailure
-  ctx.on('agent/request', async (_request, next) => {
+  let delegation
+  ctx.on('agent/request', async (request, next) => {
     if (receiptFailure) throw receiptFailure
     await beforeRequest()
+    const header = request.agent?.session?.header
+    // A synchronous child infers inside the parent's still-open tool call.
+    // Revalidate the same operation on each request. Nested tools stay fenced.
+    if (delegation && header?.origin === 'subagent' && header.parentSession &&
+        header.parentSession === agent.session.header.id && request.agent !== agent) {
+      const id = delegation
+      const current = await rpc(message ? 'matrix.message.owned' : 'current', { identity })
+      const execution = (message ? current : current.task)?.execution
+      const operation = execution?.checkpoint?.operation
+      if (delegation !== id || operation?.id !== id || operation.state !== 'started' ||
+          (message ? current.recovery !== 'verify' : execution.runtime !== 'deepseek-harness' || execution.state !== 'active')) {
+        throw new Error('Child inference lost its parent delegation')
+      }
+      return next()
+    }
     await checkExecution(identity, rpc)
     return next()
   })
@@ -120,6 +136,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
       if (sandboxRequest) call.pre_effect_error_codes = [...(call.pre_effect_error_codes ?? []), 'SANDBOX_ESCALATION_REJECTED']
       const operation_id = await rpc(message ? 'matrix.message.begin_tools' : 'begin_tools', { identity, calls: [call] })
       active = execution.rootCallId || call.id
+      if (['subagent', 'fork'].includes(call.name) && !call.arguments?.run_in_background) delegation = operation_id
       uncertain = false
       try {
         let result = await next()
@@ -167,6 +184,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
         return result
       } finally {
         active = undefined
+        delegation = undefined
       }
     })
     queue = run.catch(() => {})
