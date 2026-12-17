@@ -13,6 +13,7 @@ export class MatrixProgress {
     Object.assign(this, { transport, session, runId, taskPhase })
     this.closed = false
     this.calls = new Map()
+    this.childCount = 0
     this.supplementId = undefined
     this.supplements = new Set()
     this.thinkingQueue = Promise.resolve()
@@ -158,9 +159,14 @@ export class MatrixProgress {
       const block = { type: 'tool_call', tool_name: data.name, tool_call_id: data.callId,
         arguments: this.bounded(args && typeof args === 'object' && !Array.isArray(args) ? args : { value: args }),
         status: 'running', started_at: Date.now() }
-      if (['subagent', 'fork'].includes(data.name) && typeof args?.description === 'string') {
+      if (['subagent', 'fork'].includes(data.name)) {
+        const number = ++this.childCount
+        const label = value => typeof value === 'string' ? this.safe(value).trim().split('\n', 1)[0] : ''
+        const name = label(args?.name || args?.agent_name).slice(0, 48) || `子智能体 ${number}`
+        const task = label(args?.description || args?.task || args?.prompt).slice(0, 160)
         block.subagent_action = 'spawn_agent'
-        block.subagent_target = this.safe(args.description).trim().split('\n', 1)[0].slice(0, 160)
+        block.subagent_target = task
+        block.subagents = [{ id: `child-${number}`, name, task, status: 'running' }]
       }
       const receipt = await this.send(block, undefined, segment)
       this.calls.set(data.callId, { block, eventId: receipt.event_id, segment })
@@ -170,6 +176,9 @@ export class MatrixProgress {
         if (!call || result.type !== 'tool-result') continue
         call.block = { ...call.block, status: result.isError ? 'failed' : 'succeeded',
           result: this.bounded(result.content), finished_at: Date.now() }
+        if (call.block.subagents) {
+          call.block.subagents = call.block.subagents.map(child => ({ ...child, status: result.isError ? 'failed' : 'completed' }))
+        }
         await this.send(call.block, call.eventId, call.segment)
       }
     }
