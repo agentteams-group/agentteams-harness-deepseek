@@ -55,5 +55,5 @@ test('a pending thinking edit does not delay the tool card, results still edit i
   assert.deepEqual(sent,[['running',undefined],['succeeded','$card']])
   slow.resolve()
   await progress.queue
-  assert.deepEqual(sent.slice(2).map(row => row[0]), ['thinking','error'])
+  assert.deepEqual(sent.slice(2).map(row => row[0]), ['thinking','end'])
 })
