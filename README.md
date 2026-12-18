@@ -13,8 +13,8 @@ at AgentTeams commit `67c8e807c4d210537b753f8121710181825bdfac` (Apache-2.0).
 
 This experimental harness supports Manager, Worker and Team Leader roles using
 the same image and the declared member role. It preserves
-the tested `@deepseek-ai/dsh@0.1.1-rc.2` dependency overrides and tool-call ID
-compatibility fix. Manager private rooms use the saved DM policy and verified
+the tested `@deepseek-ai/dsh@0.3.0-rc.2` dependency overrides (the 0.3.0 line
+carries the streamed tool-call ID fix upstream). Manager private rooms use the saved DM policy and verified
 room membership, including additional authorized Human accounts.
 
 The native output budget defaults to 16,384 tokens. Set the existing

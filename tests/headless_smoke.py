@@ -33,7 +33,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({'content': type(self).prompt_content, 'etag': type(self).prompt_content or 'empty'}).encode())
 
     def do_POST(self):
-        assert self.path == '/chat/completions', self.path
+        assert self.path == '/v1/messages', self.path
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if type(self).fail_model:
             self.send_response(401)
@@ -42,7 +42,7 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":{"message":"native model Unauthorized HTTP 401","type":"invalid_api_key"}}')
             return
         if request.get('tools'):
-            type(self).agent_requests.append(request['messages'])
+            type(self).agent_requests.append(request)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if any(type(self).expected_event in path.read_text() for path in type(self).checkpoints.glob('*.json')):
@@ -52,30 +52,56 @@ class Model(BaseHTTPRequestHandler):
                 raise AssertionError('Native input must be checkpointed before the model answers')
         assert request['model'] == 'deepseek-v4-flash', request['model']
         type(self).calls += 1
-        type(self).tool_messages.extend(m for m in request['messages'] if m.get('role') == 'tool')
-        if any(m.get('role') == 'tool' and 'tool replay smoke' in json.dumps(m) for m in request['messages']):
+        tool_results = [
+            block
+            for message in request['messages']
+            for block in message.get('content', [])
+            if isinstance(block, dict) and block.get('type') == 'tool_result'
+        ]
+        type(self).tool_messages.extend(tool_results)
+        if any('tool replay smoke' in json.dumps(block) for block in tool_results):
             type(self).saw_tool_result = True
+        # Auxiliary model calls (for example session titles) have no tools and
+        # may race the agent request. Send the fixture only to the agent.
+        if not type(self).sent_tool and any(t.get('name') == 'read' for t in request.get('tools', [])):
+            type(self).sent_tool = True
+            arguments = json.dumps({'file_path': str(type(self).output_file)})
+            self._stream(request['model'], [
+                ('message_start', {'type': 'message_start', 'message': {
+                    'id': 'msg-smoke-tool', 'type': 'message', 'role': 'assistant',
+                    'model': request['model'], 'content': [], 'stop_reason': None, 'stop_sequence': None,
+                    'usage': {'input_tokens': 1, 'output_tokens': 0}}}),
+                ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {
+                    'type': 'tool_use', 'id': 'call-smoke-1', 'name': 'read', 'input': {}}}),
+                ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {
+                    'type': 'input_json_delta', 'partial_json': arguments}}),
+                ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+                ('message_delta', {'type': 'message_delta', 'delta': {
+                    'stop_reason': 'tool_use', 'stop_sequence': None}, 'usage': {'output_tokens': 1}}),
+                ('message_stop', {'type': 'message_stop'}),
+            ])
+            return
+        self._stream(request['model'], [
+            ('message_start', {'type': 'message_start', 'message': {
+                'id': 'msg-smoke-text', 'type': 'message', 'role': 'assistant',
+                'model': request['model'], 'content': [], 'stop_reason': None, 'stop_sequence': None,
+                'usage': {'input_tokens': 1, 'output_tokens': 0}}}),
+            ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {
+                'type': 'text', 'text': ''}}),
+            ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {
+                'type': 'text_delta', 'text': 'HEADLESS_SMOKE_OK'}}),
+            ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+            ('message_delta', {'type': 'message_delta', 'delta': {
+                'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 1}}),
+            ('message_stop', {'type': 'message_stop'}),
+        ])
+
+    def _stream(self, model, events):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        # Auxiliary model calls (for example session titles) have no tools and
-        # may race the agent request. Send the fixture only to the agent.
-        if not type(self).sent_tool and any(t.get('function', {}).get('name') == 'read' for t in request.get('tools', [])):
-            type(self).sent_tool = True
-            arguments = json.dumps({'file_path': str(type(self).output_file)})
-            for delta, finish in [
-                ({'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call-smoke-1', 'type': 'function', 'function': {'name': 'read', 'arguments': arguments}}]}, None),
-                ({'tool_calls': [{'index': 0, 'id': '', 'function': {'arguments': ''}}]}, 'tool_calls'),
-            ]:
-                self.wfile.write(('data: ' + json.dumps({'id': 'smoke-tool', 'object': 'chat.completion.chunk', 'model': request['model'], 'created': 1, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}) + '\n\n').encode())
-            self.wfile.write(b'data: [DONE]\n\n')
-            return
-        self.wfile.write(('data: ' + json.dumps({
-            'id': 'smoke-completion', 'object': 'chat.completion.chunk',
-            'model': request['model'], 'created': 1,
-            'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'HEADLESS_SMOKE_OK'}, 'finish_reason': 'stop'}],
-            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
-        }) + '\n\ndata: [DONE]\n\n').encode())
+        for event_type, event in events:
+            self.wfile.write(('event: %s\ndata: %s\n\n' % (event_type, json.dumps(event))).encode())
 
     def log_message(self, *_args):
         pass
@@ -142,7 +168,7 @@ with tempfile.TemporaryDirectory() as temp:
         old = subprocess.run(['agentteams-dsh', 'Reply HEADLESS_SMOKE_OK.'], cwd=workspace,
             env={**env, 'TEAMHARNESS_MATRIX_EVENT_ID': Model.expected_event}, capture_output=True, text=True, timeout=45)
         assert old.returncode == 0, old.stderr
-        assert any('stale-inline-revision' in json.dumps(messages) for messages in Model.agent_requests)
+        assert any('stale-inline-revision' in json.dumps(request) for request in Model.agent_requests)
         Model.sent_tool = False
         Model.agent_requests.clear()
         Model.expected_event = '$headless-smoke-first'
@@ -156,14 +182,29 @@ with tempfile.TemporaryDirectory() as temp:
 
         def check_workspace_prompt(expected):
             assert Model.agent_requests
-            for messages in Model.agent_requests:
-                system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+            for request in Model.agent_requests:
+                parts = [request.get('system') or '']
+                for message in request.get('messages', []):
+                    if message.get('role') != 'system':
+                        continue
+                    content = message.get('content')
+                    if isinstance(content, str):
+                        parts.append(content)
+                    elif isinstance(content, list):
+                        parts.extend(block.get('text', '') for block in content
+                                     if isinstance(block, dict))
+                system = '\n'.join(parts)
+                # DSH 0.3.0 keeps the earlier system prompt and appends a
+                # replacement block when a section changes on resume. The
+                # latest teamharness:collaboration block is the effective one.
+                marker = 'The following replaces the earlier instructions from teamharness:collaboration.'
+                effective = system.rsplit(marker, 1)[1] if marker in system else system
                 if expected:
-                    assert system.count(expected) == 1, 'Expected exactly one current workspace prompt'
+                    assert effective.count(expected) == 1, 'Expected exactly one current workspace prompt'
                 assert '[AgentTeams workspace prompt slot]' not in system
-                assert system.count('Worker Role — Standalone') == 1
-                assert 'stale-inline-revision' not in system
-                assert system.count('-workspace-revision') == int(bool(expected))
+                assert effective.count('Worker Role — Standalone') == 1
+                assert 'stale-inline-revision' not in effective
+                assert effective.count('-workspace-revision') == int(bool(expected))
             Model.agent_requests.clear()
 
         check_workspace_prompt('first-workspace-revision')
@@ -183,7 +224,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert resumed.returncode == 0, resumed.stderr
         assert resumed.stdout.strip() == 'HEADLESS_SMOKE_OK', resumed.stdout
         check_workspace_prompt('second-workspace-revision')
-        sessions = list(root.rglob('session.jsonl*'))
+        sessions = list(root.rglob('session*.jsonl*'))
         assert sessions, 'Native DSH session was not written'
         for path in sessions:
             if path.name.endswith('.zstd'):

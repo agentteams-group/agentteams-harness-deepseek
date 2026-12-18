@@ -160,6 +160,15 @@ export function installMatrixInteractions(ctx, options) {
       void delivery.catch(error => console.error('Matrix approval receipt:', error.message))
     }
   })
-  ctx.get('userQuestions')?.registerProvider({ ask: req => transport.ask(req) })
+  const userQuestions = ctx.get('userQuestions')
+  // DSH 0.3.0 composes answerers on an Agent-scoped Cordis waterfall and no
+  // longer exposes registerProvider; keep the interactive questions hook
+  // optional so adapter initialisation never fails (tracked capability).
+  const registerAnswerer = userQuestions && (userQuestions.registerProvider || userQuestions.registerAnswerer)
+  if (typeof registerAnswerer === 'function') {
+    registerAnswerer.call(userQuestions, { ask: req => transport.ask(req) })
+  } else {
+    ctx.logger && ctx.logger.warn && ctx.logger.warn('userQuestions answerer registration unavailable; interactive questions disabled')
+  }
   return transport
 }
