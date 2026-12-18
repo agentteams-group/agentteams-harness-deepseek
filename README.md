@@ -13,8 +13,8 @@ at AgentTeams commit `67c8e807c4d210537b753f8121710181825bdfac` (Apache-2.0).
 
 This experimental harness supports Manager, Worker and Team Leader roles using
 the same image and the declared member role. It preserves
-the tested `@deepseek-ai/dsh@0.1.1-rc.2` dependency overrides and tool-call ID
-compatibility fix. Manager private rooms use the saved DM policy and verified
+the tested `@deepseek-ai/dsh@0.3.0-rc.2` dependency overrides (the 0.3.0 line
+carries the streamed tool-call ID fix upstream). Manager private rooms use the saved DM policy and verified
 room membership, including additional authorized Human accounts.
 
 The native output budget defaults to 16,384 tokens. Set the existing
@@ -35,6 +35,21 @@ the DeepSeek adapter in this repository is overlaid on that bundle.
 make test
 make build
 make smoke
+```
+
+The DSH worker template also ships the pinned ReMe memory plugin
+(`@agentscope-ai/reme-dsh-plugin` 0.1.3, built from ReMe commit `0f2f6734`).
+Its tarball is not committed; the build receives it through the `remeplugin`
+BuildKit context. Point `REME_PLUGIN_CONTEXT` at the directory containing
+`agentscope-ai-reme-dsh-plugin-0.1.3-dsh030rc2.tgz` (SHA-256
+`eff0a48689c0752ada3ad3da607e294e38734f86c3eaac59f886cdd09201d0e9`); the
+Makefile default matches the AgentTeamGuide build workspace. The Dockerfile
+verifies that checksum, installs the plugin into the headless template profile
+next to the TeamHarness adapter, and asserts its bundle and resolved
+`reme-memory-scope`/`reme-memory` rows are present.
+
+```sh
+make build REME_PLUGIN_CONTEXT=/abs/path/to/artifacts
 ```
 
 Unit tests need Python 3.11+ and Node.js 22+ and use no model credentials.
