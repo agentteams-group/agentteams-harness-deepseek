@@ -84,13 +84,13 @@ export async function preparePublicTask(frame, call = nativeCall) {
 export async function persistDeliveryContext(state, agent, sessions, persistence) {
   if (!state.delivery?.facts.length) return
   const id = MessageId(matrixEventMessageId('task-delivery:' + JSON.stringify(state.delivery.acknowledgements), 1))
-  const message = freezeMessage({ id, role: 'user', source: { kind: 'plugin', plugin: 'agentteams.task-delivery' },
+  const message = freezeMessage({ id, role: 'user', source: { kind: 'plugin:agentteams.task-delivery' },
     content: [{ type: 'text', text: state.delivery.facts.join('\n\n') }] })
-  const existing = agent.session.events.find(event => event.type === 'user/message' && event.data.id === id)
+  const existing = agent.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.id === id)
   if (existing && !isDeepStrictEqual(existing.data, message)) throw new Error('Native delivery context identity changed')
-  if (!existing) agent.session.append('user/message', message, { surfaceOp: 'append' })
+  if (!existing) agent.session.append([['user/message', message, { surfaceOp: 'append' }]])
   await sessions.flush(agent.session)
-  const saved = await persistence.loadStored(agent.session.id)
+  const saved = await readStoredEvents(persistence, agent.session.id)
   if (!saved?.events.some(event => event.type === 'user/message' && isDeepStrictEqual(event.data, message))) {
     throw new Error('Native sent-delivery context is not durable')
   }
@@ -105,13 +105,13 @@ export async function persistDeliveryContext(state, agent, sessions, persistence
 export async function persistPhaseReceipt(state, agent, sessions, persistence) {
   if (!state.finalReceipt) return
   const id = MessageId(matrixEventMessageId('task-phase:' + state.phaseReceiptId, 1))
-  const message = freezeMessage({ id, role: 'user', source: { kind: 'plugin', plugin: 'agentteams.task-phase' },
+  const message = freezeMessage({ id, role: 'user', source: { kind: 'plugin:agentteams.task-phase' },
     content: [{ type: 'text', text: state.finalReceipt }] })
-  const existing = agent.session.events.find(event => event.type === 'user/message' && event.data.id === id)
+  const existing = agent.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.id === id)
   if (existing && !isDeepStrictEqual(existing.data, message)) throw new Error('Native phase receipt changed')
-  if (!existing) agent.session.append('user/message', message, { surfaceOp: 'append' })
+  if (!existing) agent.session.append([['user/message', message, { surfaceOp: 'append' }]])
   await sessions.flush(agent.session)
-  const stored = await persistence.loadStored(agent.session.id)
+  const stored = await readStoredEvents(persistence, agent.session.id)
   if (!stored?.events.some(event => event.type === 'user/message' && isDeepStrictEqual(event.data, message))) {
     throw new Error('Native completed Task receipt is not durable')
   }
@@ -138,14 +138,14 @@ export async function savePendingHandoffs(home, sessionId, cwd, phaseReceiptId, 
 }
 
 export async function appendConfirmedHandoffs(sessions, persistence, id, pending, confirmed) {
-  const stored = await persistence.loadStored(id)
+  const stored = await readStoredEvents(persistence, id)
   const phase = MessageId(matrixEventMessageId('task-phase:' + pending.phaseReceiptId, 1))
   if (pending.sessionId !== id || stored?.meta.cwd !== pending.cwd ||
       !stored.events.some(row => row.type === 'user/message' && row.data.id === phase &&
         row.data.source?.plugin === 'agentteams.task-phase')) throw new Error('Native submission does not match the queued handoff')
   const messages = confirmed.map(({ receiptId, fact }) => freezeMessage({
     id: MessageId(matrixEventMessageId('task-handoff:' + receiptId, 1)), role: 'user',
-    source: { kind: 'plugin', plugin: 'agentteams.task-handoff' }, content: [{ type: 'text', text: fact }] }))
+    source: { kind: 'plugin:agentteams.task-handoff' }, content: [{ type: 'text', text: fact }] }))
   if (messages.every(message => stored.events.some(row => row.type === 'user/message' &&
     isDeepStrictEqual(row.data, message)))) return
   const session = sessions.prepare(id, { seed: stored.events, meta: stored.meta, seedSource: 'persistence' })
@@ -153,12 +153,12 @@ export async function appendConfirmedHandoffs(sessions, persistence, id, pending
   try {
     sessions.announce(session)
     for (const message of messages) {
-      const existing = session.events.find(row => row.type === 'user/message' && row.data.id === message.id)
+      const existing = session.snapshotEvents().find(row => row.type === 'user/message' && row.data.id === message.id)
       if (existing && !isDeepStrictEqual(existing.data, message)) throw new Error('Confirmed handoff changed')
-      if (!existing) session.append('user/message', message, { surfaceOp: 'append' })
+      if (!existing) session.append([['user/message', message, { surfaceOp: 'append' }]])
     }
     await sessions.flush(session)
-    const saved = await persistence.loadStored(id)
+    const saved = await readStoredEvents(persistence, id)
     if (!messages.every(message => saved.events.some(row => row.type === 'user/message' &&
         isDeepStrictEqual(row.data, message)))) throw new Error('Confirmed handoff is not durable')
   } finally { leave() }
@@ -170,13 +170,13 @@ export async function persistRefreshedInputs(state, agent, sessions, persistence
     const id = MessageId(matrixEventMessageId('task-refreshed-input:' + source.eventId, 1))
     const message = freezeMessage({ id, role: 'user', source: { kind: 'user' },
       content: [{ type: 'text', text: `[Message ${source.eventId}]\n${source.body}` }] })
-    let row = agent.session.events.find(event => event.type === 'user/message' && event.data.id === id)
+    let row = agent.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.id === id)
     if (row && !isDeepStrictEqual(row.data, message)) throw new Error('Native refreshed input identity changed')
-    if (!row) row = agent.session.append('user/message', message, { surfaceOp: 'append' })
+    if (!row) row = agent.session.append([['user/message', message, { surfaceOp: 'append' }]])
     await checkpointInput(agent.session, row, { id, eventId: source.eventId, roomId: source.roomId,
       workspace: process.env.HOME, flush: async session => {
         await sessions.flush(session)
-        const stored = await persistence.loadStored(session.id)
+        const stored = await readStoredEvents(persistence, session.id)
         const saved = stored?.events.find(event => event.type === 'user/message' && event.data.id === id)
         if (!saved || !isDeepStrictEqual(saved.data, message)) throw new Error('Native refreshed Human input is not durable')
       } })
@@ -200,7 +200,7 @@ export async function installPublicTask(agentCtx, state) {
   const tools = agentCtx.get('tools')
   const schema = await state.call({ operation: 'schema', role: state.context.role })
   const restrict = Boolean(state.context.planning || state.context.review || state.context.completion)
-  const denied = tools.schemas().map(tool => tool.name).filter(name => name !== TASK && (restrict || NON_CANONICAL.has(name)))
+  const denied = tools.getAll().map(tool => tool.name).filter(name => name !== TASK && (restrict || NON_CANONICAL.has(name)))
   if (denied.length) tools.restrict({ deny: denied })
   const skill = readFileSync(join(process.env.AGENTTEAMS_PLUGIN_DIR, 'skills/team/task-management/SKILL.md'), 'utf8')
   const receipts = new Map()
@@ -260,4 +260,18 @@ export async function installPublicTask(agentCtx, state) {
     await persistDeliveryContext(state, agent, agentCtx.get('sessions'), agentCtx.get('sessionPersistence'))
     return next()
   })
+}
+
+/** Read a stored session's events through the DSH 0.3.0 persistence handles. */
+async function readStoredEvents(persistence, id) {
+  let handle
+  try {
+    handle = await persistence.open(id, 'read')
+    return { events: (await handle.read()).events }
+  } catch (error) {
+    if (error && (error.name === 'SessionPersistenceNotFoundError' || error.code === 'SESSION_PERSISTENCE_NOT_FOUND')) return undefined
+    throw error
+  } finally {
+    if (handle) await handle.close()
+  }
 }
