@@ -14,11 +14,11 @@ export function recoveryCall(action, fields) {
 }
 
 export async function commitMatrixSource(session, event, persistence, eventKey, expected, rpc = recoveryCall) {
-  // load() can return DSH's live session. loadStored() reads and decodes the
-  // committed JSONL (including zstd/packed sessions) from physical storage.
-  const physical = await persistence.loadStored(session.id)
+  // readStoredEvents() opens the stored session read-only and returns its events;
+  // the handle is closed again before the comparison below.
+  const physical = await readStoredEvents(persistence, session.id)
   const row = physical?.events.find(record => record.seq === event.seq)
-  if (physical?.meta.id !== session.id || row?.type !== 'user/message' || !isDeepStrictEqual(row.data, event.data)) {
+  if (!physical || row?.type !== 'user/message' || !isDeepStrictEqual(row.data, event.data)) {
     throw new Error('Missing matching physical DSH user message')
   }
   await rpc('matrix.native.ensure', {
@@ -200,4 +200,18 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     queue = run.catch(() => {})
     return run
   })
+}
+
+/** Read a stored session's events through the DSH 0.3.0 persistence handles. */
+async function readStoredEvents(persistence, id) {
+  let handle
+  try {
+    handle = await persistence.open(id, 'read')
+    return { events: (await handle.read()).events }
+  } catch (error) {
+    if (error && (error.name === 'SessionPersistenceNotFoundError' || error.code === 'SESSION_PERSISTENCE_NOT_FOUND')) return undefined
+    throw error
+  } finally {
+    if (handle) await handle.close()
+  }
 }
