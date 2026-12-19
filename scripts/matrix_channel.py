@@ -275,7 +275,7 @@ class MatrixClient:
         data = path.read_bytes()
         mimetype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         query = urllib.parse.urlencode({"filename": path.name})
-        paths = [f"/_matrix/client/v1/media/upload?{query}", f"/_matrix/media/v3/upload?{query}"]
+        paths = [f"/_matrix/media/v3/upload?{query}", f"/_matrix/client/v1/media/upload?{query}"]
         last_error: Exception | None = None
         for index, request_path in enumerate(paths):
             request = urllib.request.Request(

@@ -30,6 +30,24 @@ from matrix_bridge import (  # noqa: E402
 )
 
 
+class MediaUploadTest(unittest.TestCase):
+    def test_upload_prefers_the_supported_media_endpoint(self):
+        client = MatrixClient("http://matrix.local", "token")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clip.mp4"
+            path.write_bytes(b"video")
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.read.return_value = b'{"content_uri":"mxc://matrix.local/clip"}'
+            with patch("matrix_channel.urllib.request.urlopen", return_value=response) as request:
+                self.assertEqual(client.upload_media(path), ("mxc://matrix.local/clip", "video/mp4", 5))
+            request.assert_called_once()
+            sent = request.call_args.args[0]
+            self.assertEqual(urllib.parse.urlsplit(sent.full_url).path, "/_matrix/media/v3/upload")
+            self.assertEqual(sent.get_method(), "POST")
+
+
 class LimitedTimelineTest(unittest.TestCase):
     @staticmethod
     def event(event_id):
