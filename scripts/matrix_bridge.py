@@ -1066,7 +1066,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
     reuse = bool(cached and sessions.usable(view, cached, native_session_digest(cached)))
     ref = cached if reuse else "session-message-" + room_digest(source["room_id"])[:32] + "-" + uuid.uuid4().hex
     control = source.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
-    task_control = control.get("kind") in {"handoff", "task_submitted", "main_task_ready", "assistant_digest"}
+    task_control = control.get("kind") in {"handoff", "task_submitted", "main_task_ready", "assistant_digest", "task_persist"}
     task = source["body"] if task_control else claim["resume_text"]
     leader_intake = source.get("_leader_intake", False)
     if leader_intake:
