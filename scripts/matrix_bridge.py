@@ -35,6 +35,7 @@ from pathlib import Path
 
 import yaml
 
+from assistant_topics import TopicLifecycle, room_digest, remove_sessions, topic_owner
 from bridge_state import BridgeState
 from runtime_env import desired_model, deepseek_base_url, worker_environment
 from worker_runtime_config import WORKER_CONFIG_REFRESH_SECONDS, refresh_worker_snapshot
@@ -181,6 +182,13 @@ def discover_manager_rooms(client, payload, rooms, own, runtime_path, domain):
     direct = manager_allowed_senders(runtime_path, domain, "dmAllowExtra")
     transport = {"groupPolicy": "allowlist", "groupAllowFrom": list(group),
                  "dm": {"policy": "allowlist", "allowFrom": list(direct)}}
+    # A newly created topic is joined by its assistant before its owner.
+    # Reclassify dynamic rooms on membership changes instead of freezing "team".
+    for room, data in payload.get("rooms", {}).get("join", {}).items():
+        changes = data.get("state", {}).get("events", []) + data.get("timeline", {}).get("events", [])
+        if any(e.get("type") == "m.room.member" for e in changes):
+            if room != runtime_section(runtime_path, "member").get("personalRoomId"):
+                rooms.pop(room, None)
     joined = managed_rooms(client, payload, rooms, own, transport)
     for room in joined:
         rooms.setdefault(room, "team")
@@ -389,6 +397,7 @@ def refresh_runtime_config(worker_name: str, runtime_path: Path) -> bool:
 
 
 SESSION_SYNC_LOCK = threading.Lock()
+TOPICS = TopicLifecycle()
 
 
 def sync_sessions(worker_name: str) -> None:
@@ -660,7 +669,7 @@ def _execute_dsh(task, workspace, timeout_seconds, environment, poll_control, ev
 def native_session_digest(session_id):
     # DSH rc.2 uses one JSONL log beneath the session's encoded ID. Our
     # generated ASCII references use only literal, filename-safe characters.
-    if not re.fullmatch(r"session-(?:task|message)-[0-9a-f]{32}", session_id):
+    if not re.fullmatch(r"session-(?:task|message(?:-[0-9a-f]{32})?)-[0-9a-f]{32}", session_id):
         return None
     root = Path(required_env("DSH_HOME")) / "sessions"
     logs = [p for p in root.glob("*/" + session_id + "/session.jsonl*")
@@ -1055,7 +1064,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         raise RecoveryConflict("Message checkpoint changed before session admission")
     cached = (view.get("cache") or {}).get("native_ref", "")
     reuse = bool(cached and sessions.usable(view, cached, native_session_digest(cached)))
-    ref = cached if reuse else "session-message-" + uuid.uuid4().hex
+    ref = cached if reuse else "session-message-" + room_digest(source["room_id"])[:32] + "-" + uuid.uuid4().hex
     control = source.get("_task_protocol_meta", {}).get("teamharness_coordination", {})
     task_control = control.get("kind") in {"handoff", "task_submitted", "main_task_ready", "assistant_digest"}
     task = source["body"] if task_control else claim["resume_text"]
@@ -1124,7 +1133,7 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
         except MissingNativeSession:
             if not reuse:
                 raise
-            ref = "session-message-" + uuid.uuid4().hex
+            ref = "session-message-" + room_digest(source["room_id"])[:32] + "-" + uuid.uuid4().hex
             text = run_dsh(new_prompt(), workspace, timeout, **{**kwargs, "session_id":ref, "resume":False})
         group_status = "completed"
     except InterruptedError:
@@ -1340,7 +1349,26 @@ def context_control(state, workspace, worker_name):
             raise RuntimeError("DSH did not confirm compaction")
         sync_sessions(worker_name)
 
-    return RoomContextControl(read, compact)
+    class Control(RoomContextControl):
+        def request(self, room, action):
+            if action != "purge":
+                return super().request(room, action)
+            with self.condition:
+                if room in self.busy or room in self.jobs or not TOPICS.retire(room, state is not None):
+                    return {"purged": False}
+                with SESSION_SYNC_LOCK:
+                    remove_sessions(room, workspace, worker_name, mc)
+                    context_path(room).unlink(missing_ok=True)
+                    if state is not None:
+                        state.data["rooms"].pop(room, None)
+                        state.data["events"] = {k: v for k, v in state.data["events"].items()
+                                                if v.get("room_id") != room}
+                        state.save()
+                        push_runtime_state(worker_name, state.path)
+                self.finished.pop(room, None)
+                return {"purged": True}
+
+    return Control(read, compact)
 
 
 def serve_health(client, control) -> None:
@@ -1348,7 +1376,7 @@ def serve_health(client, control) -> None:
     handler = HealthHandler
     if control:
         from chat_context_http import context_handler
-        handler = context_handler(HealthHandler, lambda: client.token, control.request)
+        handler = context_handler(HealthHandler, lambda: client.token, control.request, allow_topic_purge=True)
     server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     server.timeout = 1
     while not STOP.is_set():
@@ -1419,9 +1447,11 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             prompt_inputs.observe(since, payload, prompt_room)
 
     checked = set()
+    owners = {}
 
     def observe(payload):
         checked.clear()
+        owners.clear()
         joined.clear()
         joined.update(joined_rooms(client, payload, rooms, own, transport))
         return joined
@@ -1432,11 +1462,17 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             return
         from task_coordination import include_task_rooms
         discover_direct_room(client, room, rooms, own, transport)
+        if record["member"].get("role") == "team_leader":
+            owner = topic_owner(client, room, own)
+            if owner is not None:
+                owners[room] = owner if rooms.get(room) == "personal" else False
         include_task_rooms(rooms, {room})
         checked.add(room)
 
     def classify(room, raw):
         resolve_room(room)
+        if room in owners and owners[room] != raw.get("sender"):
+            return None
         source = {"room_id": room, "event_id": raw["event_id"], "input": raw}
         native = managed_matrix_event(source, rooms, own, agents, transport)
         return native[:2] if native else None
@@ -1469,6 +1505,8 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                 if row["event_id"] in reconciled_controls:
                     continue
                 resolve_room(room)
+                if room in owners and owners[room] != row["input"].get("sender"):
+                    continue
                 receiver.require_room(room)
                 parsed = managed_matrix_event(row, rooms, own, agents, transport)
                 if parsed is None:
@@ -1568,6 +1606,14 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         reported_ready = True
 
     def run_message(source):
+        if not TOPICS.enter(source["room_id"]):
+            return
+        try:
+            process_message(source)
+        finally:
+            TOPICS.leave(source["room_id"])
+
+    def process_message(source):
         direct = direct_member(client, source, own, rooms, agents)
         directory = workspace / ".rooms" / hashlib.sha256(source["room_id"].encode()).hexdigest()
         directory.mkdir(parents=True, exist_ok=True)
@@ -1761,6 +1807,7 @@ def main() -> int:
         subprocess.run(["agt", "worker", "report-ready", "--name",
                         os.getenv("AGENTTEAMS_WORKER_CR_NAME", worker_name)], check=True)
     while not STOP.is_set():
+        events = []
         try:
             if refresh_runtime_config(worker_name, runtime_path):
                 own_user_id, room_types = runtime_matrix_context(runtime_path, worker_name, matrix_domain)
@@ -1779,9 +1826,17 @@ def main() -> int:
                     client, payload, room_types, own_user_id, runtime_path, matrix_domain)
             client.fill_timeline_gaps(payload, since, room_types)
             events = matrix_events(payload, room_types, own_user_id, agent_user_ids, allowed_senders)
+            if allowed_senders is not None:
+                primary = runtime_section(runtime_path, "member").get("personalRoomId")
+                owners = {room: topic_owner(client, room, own_user_id) for room in
+                          {event["room_id"] for event in events} if room != primary}
+                events = [event for event in events if owners.get(event["room_id"]) is None or
+                          (room_types.get(event["room_id"]) == "personal" and owners[event["room_id"]] == event["sender"])]
             recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_user_id, admitted_tasks, source_events=events)
             batch_complete = True
             for event in events:
+                if not TOPICS.enter(event["room_id"]):
+                    continue
                 if manager_receipts and manager_receipts.was_completed(event["room_id"], event["event_id"]):
                     continue
                 if event.get("coordination_session", "").startswith("coordination-task:"):
@@ -1821,6 +1876,9 @@ def main() -> int:
                             task = "Continue the original request using all supplementary information. Preserve conversation context and earlier results.\n\n" + "\n\n".join(inputs)
                         if allowed_senders is not None:
                             task = f"Current Matrix room: {event['room_id']}\nSender: {event['sender']}\n\n{task}"
+                        if allowed_senders is not None and direct and (event["room_id"] == primary or owners.get(event["room_id"]) == event["sender"]):
+                            task = ("Verified private Manager conversation. Use gateway-management here for secure input. "
+                                    "Controller verifies admin/L1 authorization for the Matrix sender.\n") + task
                         if event["kind"] != "text":
                             task, _saved_path = materialize_attachment(event, client, workspace, attachment_max_bytes)
                         outbox_before = state.outbox_before_for(event["event_id"])
@@ -1948,6 +2006,9 @@ def main() -> int:
             trace_event("matrix.failed", error_type=type(error).__name__, error=str(error)[:4096])
             print(f"[agentteams-dsh-worker] channel error: {error}", flush=True)
             STOP.wait(2)
+        finally:
+            for processed in events:
+                TOPICS.leave(processed["room_id"])
     return 0
 
 

@@ -77,6 +77,7 @@ COPY scripts/deepseek-harness-worker-entrypoint.sh /opt/agentteams/scripts/deeps
 COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
 COPY scripts/agentteams-dsh /usr/local/bin/agentteams-dsh
 COPY scripts/bridge_state.py /opt/agentteams/scripts/bridge_state.py
+COPY scripts/assistant_topics.py /opt/agentteams/scripts/assistant_topics.py
 COPY scripts/matrix_channel.py /opt/agentteams/scripts/matrix_channel.py
 COPY scripts/matrix_bridge.py /opt/agentteams/scripts/matrix_bridge.py
 COPY scripts/protected_dsh.py /opt/agentteams/scripts/protected_dsh.py
