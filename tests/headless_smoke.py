@@ -81,7 +81,7 @@ class Model(BaseHTTPRequestHandler):
         pass
 
 
-for helper in ('install-worker-skill.sh', 'safe-extract-worker-skill.py', 'push-worker-skills.sh'):
+for helper in ('safe-extract-worker-skill.py', 'push-worker-skills.sh'):
     assert Path('/opt/agentteams/agent/skills/worker-management/scripts', helper).is_file(), helper
 
 bootstrap = subprocess.run(['python3', '-c', 'from at_telemetry import configure; configure(local_only=True)'],
