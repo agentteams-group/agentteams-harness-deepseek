@@ -97,7 +97,7 @@ COPY --from=controller \
     /opt/agentteams/agent/skills/worker-management/scripts/safe-extract-worker-skill.py \
     /opt/agentteams/agent/skills/worker-management/scripts/push-worker-skills.sh \
     /opt/agentteams/agent/skills/worker-management/scripts/
-COPY --from=agentteams-controller /opt/agentteams/agent/skills/worker-management/references/skills-management.md /opt/agentteams/agent/skills/worker-management/references/
+COPY --from=agentteams /manager/agent/skills/worker-management/references/skills-management.md /opt/agentteams/agent/skills/worker-management/references/
 
 COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec /opt/venv/agentteams/bin/python3 /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
