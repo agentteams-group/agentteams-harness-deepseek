@@ -16,6 +16,21 @@ from task_recovery import RecoveryConflict, RecoveryUnavailable
 
 
 class ManagedMatrixTest(unittest.TestCase):
+    def test_saved_inspection_is_quiet_or_delivered_without_wake_reference(self):
+        source = {"room_id":"!room:test", "event_id":"$wake", "coordination_session":"coordination-persist:1",
+                  "_task_protocol_meta":{"teamharness_coordination":{"kind":"task_persist"}}}
+        claim = {"identity":{}, "saved_result":"NO_REPLY", "input":{"input":{"content":{}}},
+                 "execution":{"checkpoint":{}}}
+        matrix = Mock()
+        with patch("worker_matrix_raw.publish_raw_saved", return_value="$sent") as send, patch.object(bridge,"progress_run_id",return_value="r"):
+            bridge.deliver_managed_message(Mock(), matrix, claim, source, "@leader:test", set())
+            send.assert_not_called()
+            matrix.message_complete.assert_called_once()
+            claim["saved_result"] = "Review required"
+            bridge.deliver_managed_message(Mock(), matrix, claim, source, "@leader:test", set())
+            self.assertNotIn("m.relates_to", send.call_args.kwargs["content"])
+            self.assertNotIn("org.agentteams.progress_only", send.call_args.kwargs["content"])
+
     def test_media_steer_uses_native_workspace_before_acceptance(self):
         with tempfile.TemporaryDirectory() as root:
             client = Mock()

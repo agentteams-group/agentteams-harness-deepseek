@@ -1014,7 +1014,7 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
         if not any(status.get(k) is True for k in ("settled", "retry_queued", "reused", "replaced", "failed")):
             raise RecoveryUnavailable("Task closure has no confirmed disposition")
         return matrix.message_complete(identity)
-    if source.get("_leader_intake"):
+    if source.get("_leader_intake") or packet.get("kind") == "task_persist":
         from leader_room_input import quiet_leader_result
         if quiet_leader_result(text):
             return matrix.message_complete(identity)
@@ -1029,7 +1029,9 @@ def deliver_managed_message(client, matrix, claim, source, own, agents):
     relation = (claim["input"]["input"]["content"].get("m.relates_to") or {})
     if relation.get("rel_type") == "m.thread" and relation.get("event_id"):
         content["m.relates_to"].update(rel_type="m.thread", event_id=relation["event_id"])
-    if source.get("coordination_session"):
+    if packet.get("kind") == "task_persist":
+        content.pop("m.relates_to", None)
+    elif source.get("coordination_session"):
         content["org.agentteams.progress_only"] = True
     else:
         mentions = reply_mention_user_ids(source, text, agents, own)
@@ -1159,14 +1161,14 @@ def recover_message(client, matrix, sessions, source, own, agents, worker, works
             execution_status(client, source, group_status)
     matrix.message_current(identity)
     sync_sessions(worker)
-    if leader_intake:
+    if leader_intake or control.get("kind") == "task_persist":
         from leader_room_input import leader_result
         text = leader_result(text)
         if text == "NO_REPLY":
             matrix.message_save_reply(identity, "NO_REPLY")
             matrix.message_complete(identity)
             return
-    outputs = changed_outbox_files(workspace, before)
+    outputs = [] if control.get("kind") == "task_persist" else changed_outbox_files(workspace, before)
     if control.get("kind") == "main_task_ready" and control.get("id") and text.strip() == "NO_REPLY":
         saved = matrix.message_save_reply(identity, "NO_REPLY")
         return deliver_managed_message(client, matrix, saved, source, own, agents)
@@ -1916,7 +1918,11 @@ def main() -> int:
                     else:
                         answer, output_paths = cached_answer
 
-                    if event.get("coordination_session", "").startswith("coordination-assistant:"):
+                    inspection = ((event.get("_task_protocol_meta") or {}).get("teamharness_coordination") or {}).get("kind") == "task_persist"
+                    if inspection:
+                        from leader_room_input import leader_result
+                        answer, output_paths = leader_result(answer), []
+                    if (inspection and answer == "NO_REPLY") or event.get("coordination_session", "").startswith("coordination-assistant:"):
                         state.mark_completed(event["event_id"], "")
                         state.save()
                         push_runtime_state(worker_name, state_path)
@@ -1929,12 +1935,12 @@ def main() -> int:
                     reply_event_id = client.send_text(
                         event["room_id"],
                         answer,
-                        event["event_id"],
+                        "" if inspection else event["event_id"],
                         f"{event['event_id']}:reply",
                         reply_mentions,
                         bool(source_agent),
                         run_id=progress_run_id(room=event["room_id"], event_id=event["event_id"]),
-                        **({"progress_only": True} if event.get("coordination_session") else {}),
+                        **({"progress_only": True} if event.get("coordination_session") and not inspection else {}),
                     )
                     trace_event("message.sent", room_id=event["room_id"], event_id=event["event_id"], reply_event_id=reply_event_id)
                     send_output_paths(
