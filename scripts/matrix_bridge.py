@@ -497,10 +497,13 @@ def run_dsh(
     projection = worker_environment(Path(runtime_path), environment.get("AGENTTEAMS_WORKER_NAME", "")) if runtime_path else {}
     if projection:
         environment.update(projection)
-    if runtime_path and "DEEPSEEK_BASE_URL" not in projection:
+    projected_gateway = "DEEPSEEK_BASE_URL" in projection
+    if runtime_path and not projected_gateway:
         model, gateway = desired_model(Path(runtime_path))
         if model:
             environment["TEAMHARNESS_DSH_MODEL"] = model
+        projected_gateway = not environment.get("DEEPSEEK_BASE_URL") and bool(
+            gateway or environment.get("AGENTTEAMS_AI_GATEWAY_URL"))
         environment["DEEPSEEK_BASE_URL"] = deepseek_base_url(
             environment.get("DEEPSEEK_BASE_URL", ""),
             environment.get("AGENTTEAMS_AI_GATEWAY_URL", ""), gateway,
@@ -508,6 +511,9 @@ def run_dsh(
     # The native DeepSeek adapter sends provider-specific thinking options that GPT rejects.
     if environment.get("TEAMHARNESS_DSH_MODEL", "").rsplit("/", 1)[-1].lower().startswith("gpt-"):
         environment.setdefault("DSH_MODEL_API", "openai-responses")
+    elif projected_gateway:
+        # Core projects OpenAI routes. Native DSH 0.3 uses /v1/messages.
+        environment.setdefault("DSH_MODEL_API", "openai-completions")
     environment.pop("AGENTTEAMS_WORKER_GATEWAY_KEY", None)
     environment.update(
         {
@@ -793,6 +799,20 @@ class TaskRoomControls:
             for control in self.pending:
                 reject_group_steer(self.group, control)
             self.group.close(status)
+
+
+def task_needs_delivery(task, checkpoint):
+    if checkpoint.get("delivery") == "pending":
+        return True
+    # An amended assignment can submit from a Matrix message turn. That turn
+    # acknowledges the message, but only the Task claim can recover the saved
+    # report and publish the device-bound reply that releases the handoff.
+    handoff = task.get("task_handoff") or {}
+    return bool(task["status"] == "completed" and task.get("result_path")
+                and handoff.get("awaitingReply") is True
+                and task.get("submission_id") and handoff.get("submissionId") == task["submission_id"]
+                and not checkpoint.get("result") and not checkpoint.get("delivery")
+                and (checkpoint.get("operation") or {}).get("state") != "started")
 
 
 def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_user_id, admitted,
@@ -1695,9 +1715,10 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     execution = task.get("execution") or {}
                     identity = (entry["team_id"], task["task_id"], execution.get("generation"))
                     checkpoint = execution.get("checkpoint") or {}
+                    delivery = task_needs_delivery(task, checkpoint)
                     if (not room or room in running
-                        or (task["status"] in {"submitted", "completed"} and checkpoint.get("delivery") != "pending")
-                        or (identity in admitted and checkpoint.get("delivery") != "pending"
+                        or (task["status"] in {"submitted", "completed"} and not delivery)
+                        or (identity in admitted and not delivery
                             and not any(source["room_id"] == room and source.get("coordination_session", "").startswith(
                                 "coordination-task:" + task["task_id"] + ":") for source in notifications))):
                         continue

@@ -3,12 +3,12 @@ import test from 'node:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { ToolRuntime, defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { SessionStore } from '@deepseek-ai/dsh-session'
-import { JsonlSessionPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { installTools, executeTool, sessionContext, openSession, readSession } from './session-fixture.mjs'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 
 const { nativeCall, preparePublicTask, installPublicTask, persistRefreshedInputs, persistDeliveryContext, persistPhaseReceipt, savePendingHandoffs, appendConfirmedHandoffs } = await import(
   process.env.AGENTTEAMS_PUBLIC_TASK_MODULE ?? new URL('../../plugins/teamharness/adapters/deepseek-harness/public-task.js', import.meta.url).href)
@@ -40,9 +40,9 @@ test('verified execution keeps its authenticated actor without binding another H
 })
 
 test('verified planning requires an overview before any Task mutation', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SystemPrompt).await()
-  await ctx.plugin(ToolRuntime, { mode: 'native' }).await()
+  await installTools(ctx)
   const agent = {}
   const scoped = createScope(ctx, agent)
   try {
@@ -66,15 +66,15 @@ test('verified planning requires an overview before any Task mutation', async ()
 
 test('native terminal tool and stored receipt retain sent facts with silent presentation', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-terminal-facts-'))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   let scoped
   try {
     await ctx.plugin(SystemPrompt).await()
-    await ctx.plugin(ToolRuntime, { mode: 'native' }).await()
+    await installTools(ctx)
     await ctx.plugin(SessionStore).await()
     await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'native'), compression: 'none' }).await()
     const sessions = ctx.get('sessions'), persistence = ctx.get('sessionPersistence')
-    const session = sessions.create('session-terminal', { meta: { cwd: root } })
+    const { session } = await openSession(ctx, 'session-terminal', root)
     const agent = { session }
     scoped = createScope(ctx, agent)
     const outcome = { phaseComplete: true, receiptId: 'saved', fact: 'Saved immutable result.',
@@ -84,7 +84,7 @@ test('native terminal tool and stored receipt retain sent facts with silent pres
       context: { task: { id: 'own', spec: 'Own duty' }, inputs: [{ files: [{ name: 'input.json', preview: 'Never inject preview' }] }] } },
       pending: [], call: request => request.operation === 'task' ? outcome : nativeCall(request) }
     await installPublicTask(scoped.ctx, state)
-    const result = await scoped.ctx.get('tools').execute({ agent, callId: 'submit', name: 'mcp__teamharness__task',
+    const result = await executeTool(scoped.ctx.get('tools'), { agent, callId: 'submit', name: 'mcp__teamharness__task',
       arguments: { action: 'submit', taskId: 'own', summary: 'Done' }, signal: new AbortController().signal })
     assert.equal(result.isError, false)
     assert.equal(result.concludesTurn, true)
@@ -95,7 +95,7 @@ test('native terminal tool and stored receipt retain sent facts with silent pres
     const prompt = await scoped.ctx.get('systemPrompt').assemble({ scope: agent })
     assert.doesNotMatch(prompt.sections.map(section => section.text).join('\n'), /Never inject preview/)
     await persistPhaseReceipt(state, agent, sessions, persistence)
-    const stored = await persistence.loadStored(session.id)
+    const stored = await readSession(persistence, session.id)
     assert.ok(stored.events.some(event => event.type === 'user/message' &&
       JSON.stringify(event.data).includes('Matrix event $sent')))
   } finally {
@@ -110,7 +110,7 @@ test('native terminal tool and stored receipt retain sent facts with silent pres
 
 test('real DSH scope shadows old MCP Task, restricts legacy tools and preserves the common receipt', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-public-task-'))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   const original = { path: process.env.PATH, home: process.env.HOME }
   let scoped
   try {
@@ -119,12 +119,12 @@ test('real DSH scope shadows old MCP Task, restricts legacy tools and preserves 
     process.env.PATH = join(root, 'bin') + ':' + original.path
     process.env.HOME = root
     await ctx.plugin(SystemPrompt).await()
-    await ctx.plugin(ToolRuntime, { mode: 'native' }).await()
+    await installTools(ctx)
     const tools = ctx.get('tools')
     let oldCalls = 0
     for (const name of ['task', 'mcp__teamharness__task', 'mcp__teamharness__taskflow', 'business_read']) {
-      tools.register(defineContentToolFixture({ name, description: 'Own native fixture', parameters: {},
-        async execute() { oldCalls++; return [{ type: 'text', text: 'legacy' }] } }))
+      tools.register({ output: { schema: { type: 'array', items: { type: 'object' } }, render: (_args, value) => value }, name, description: 'Own native fixture', parameters: {},
+        async execute() { oldCalls++; return [{ type: 'text', text: 'legacy' }] } })
     }
     const key = {}, agent = key
     scoped = createScope(ctx, key)
@@ -132,14 +132,14 @@ test('real DSH scope shadows old MCP Task, restricts legacy tools and preserves 
     await installPublicTask(scoped.ctx, state)
     const native = scoped.ctx.get('tools')
     assert.equal(tools.get('mcp__teamharness__task', key).execute, state.nativeExecute)
-    const names = native.schemas(key).map(tool => tool.name)
+    const names = native.getAll(key).map(tool => tool.name)
     assert.ok(names.includes('mcp__teamharness__task'))
     assert.ok(names.includes('business_read'))
     assert.ok(!names.includes('task'))
-    assert.ok(tools.schemas().some(tool => tool.name === 'task'))
+    assert.ok(tools.getAll().some(tool => tool.name === 'task'))
     assert.ok(!names.includes('mcp__teamharness__taskflow'))
-    assert.ok(tools.schemas().some(tool => tool.name === 'mcp__teamharness__taskflow'))
-    const execute = arguments_ => native.execute({ agent, callId: 'own-call', name: 'mcp__teamharness__task',
+    assert.ok(tools.getAll().some(tool => tool.name === 'mcp__teamharness__taskflow'))
+    const execute = arguments_ => executeTool(native, { agent, callId: 'own-call', name: 'mcp__teamharness__task',
       arguments: arguments_, signal: new AbortController().signal })
     const response = await execute({ action: 'submit', taskId: 'own', summary: 'Own native fixture' })
     assert.equal(response.isError, false, JSON.stringify(response))
@@ -165,25 +165,25 @@ test('real DSH scope shadows old MCP Task, restricts legacy tools and preserves 
 
 test('native DSH user-message flush and physical readback precede releasing input refresh', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-public-refresh-'))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   const home = process.env.HOME
   try {
     process.env.HOME = root
     await ctx.plugin(SessionStore).await()
     await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'native'), compression: 'none' }).await()
     const sessions = ctx.get('sessions'), persistence = ctx.get('sessionPersistence')
-    const session = sessions.create('session-public-task', { meta: { cwd: root } })
+    const { session } = await openSession(ctx, 'session-public-task', root)
     const state = { pending: [{ eventId: '$late', roomId: '!fixture:test', userId: '@human:test', body: 'Own corrected Human input' }],
       context: { inputRefreshPending: true } }
     await persistRefreshedInputs(state, { session }, sessions, persistence)
     assert.equal(state.context.inputRefreshPending, undefined)
-    const saved = await persistence.loadStored(session.id)
+    const saved = await readSession(persistence, session.id)
     const row = saved.events.find(event => event.type === 'user/message')
     assert.equal(row.data.role, 'user')
     assert.match(row.data.content[0].text, /\[Message \$late\]\nOwn corrected Human input/)
     state.pending = [{ eventId: '$unsaved', roomId: '!fixture:test', userId: '@human:test', body: 'Do not acknowledge this' }]
     state.context.inputRefreshPending = true
-    await assert.rejects(persistRefreshedInputs(state, { session }, sessions, { loadStored: async () => undefined }), /not durable/)
+    await assert.rejects(persistRefreshedInputs(state, { session }, sessions, { open: async () => { throw Object.assign(new Error(), { code: 'SESSION_PERSISTENCE_NOT_FOUND' }) } }), /not durable/)
     assert.equal(state.context.inputRefreshPending, true)
   } finally {
     await ctx.registry.delete(JsonlSessionPersistence)
@@ -210,27 +210,27 @@ test('canonical phase admission is required before planning and inactive phases 
 
 test('delivery context uses native plugin message and only acknowledges durable SDK data', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-public-delivery-'))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   const home = process.env.HOME
   try {
     process.env.HOME = root
     await ctx.plugin(SessionStore).await()
     await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'native'), compression: 'none' }).await()
     const sessions = ctx.get('sessions'), persistence = ctx.get('sessionPersistence')
-    const session = sessions.create('session-delivery', { meta: { cwd: root } })
+    const { session } = await openSession(ctx, 'session-delivery', root)
     let acknowledgements = 0
     const state = { delivery: { facts: ['Verified original room received accepted artifacts.'], acknowledgements: ['sent-1'] },
       middle: {}, deliveryPath: join(root, 'context/cursor.json'), call: async payload => {
         assert.equal(payload.operation, 'ack_delivery_context'); acknowledgements++; return { sent: ['sent-1'] }
       } }
-    await assert.rejects(persistDeliveryContext(state, { session }, sessions, { loadStored: async () => undefined }), /not durable/)
+    await assert.rejects(persistDeliveryContext(state, { session }, sessions, { open: async () => { throw Object.assign(new Error(), { code: 'SESSION_PERSISTENCE_NOT_FOUND' }) } }), /not durable/)
     assert.equal(acknowledgements, 0)
     await persistDeliveryContext(state, { session }, sessions, persistence)
     assert.equal(acknowledgements, 1)
-    const saved = await persistence.loadStored(session.id)
+    const saved = await readSession(persistence, session.id)
     const rows = saved.events.filter(event => event.type === 'user/message')
     assert.equal(rows.length, 1)
-    assert.equal(rows[0].data.source.kind, 'plugin')
+    assert.equal(rows[0].data.source.kind, 'plugin:agentteams.task-delivery')
     assert.match(rows[0].data.content[0].text, /accepted artifacts/)
   } finally {
     await ctx.registry.delete(JsonlSessionPersistence)
@@ -242,7 +242,7 @@ test('delivery context uses native plugin message and only acknowledges durable 
 
 test('delayed dispatch is recorded once in the closed submitting session without an agent', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-late-handoff-'))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   const id = 'session-task-' + '1'.repeat(32)
   const eventId = 'a'.repeat(32)
   const receiptId = JSON.stringify(['dispatch', eventId, 'matrix:$sent'])
@@ -250,28 +250,26 @@ test('delayed dispatch is recorded once in the closed submitting session without
     await ctx.plugin(SessionStore).await()
     await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'store'), compression: 'none' }).await()
     const sessions = ctx.get('sessions'), persistence = ctx.get('sessionPersistence')
-    const session = sessions.prepare(id, { meta: { cwd: root } })
-    const leave = sessions.enter(session)
-    sessions.announce(session)
+    const { session, close } = await openSession(ctx, id, root)
     const phase = { finalReceipt: '已提交此阶段成果。', phaseReceiptId: 'submission-receipt' }
     await persistPhaseReceipt(phase, { session }, sessions, persistence)
-    leave()
+    await close()
     const result = { task: { id: 'child', mainTaskId: 'main', submissionId: 'revision' },
       notification: { status: 'queued', eventId }, secretSnapshot: 'do not copy' }
     await savePendingHandoffs(root, id, root, phase.phaseReceiptId, result, [])
     const pending = JSON.parse(await readFile(join(root, 'sessions', '.task-handoffs', id + '.json'), 'utf8'))
     assert.equal(pending.result.secretSnapshot, undefined)
     const confirmed = [{ receiptId, fact: '已通知下游。Matrix 事件 $sent。' }]
-    await appendConfirmedHandoffs(sessions, persistence, id, pending, confirmed)
-    const first = (await persistence.loadStored(id)).events
-    await appendConfirmedHandoffs(sessions, persistence, id, pending, confirmed)
-    const events = (await persistence.loadStored(id)).events
-    const sent = events.filter(row => row.type === 'user/message' && row.data.source.plugin === 'agentteams.task-handoff')
+    await appendConfirmedHandoffs(sessions, ctx.sessionData, persistence, id, pending, confirmed)
+    const first = (await readSession(persistence, id)).events
+    await appendConfirmedHandoffs(sessions, ctx.sessionData, persistence, id, pending, confirmed)
+    const events = (await readSession(persistence, id)).events
+    const sent = events.filter(row => row.type === 'user/message' && row.data.source.kind === 'plugin:agentteams.task-handoff')
     assert.equal(sent.length, 1)
     assert.equal(sent[0].data.content[0].text, confirmed[0].fact)
     assert.deepEqual(events, first)
     assert.equal(events.filter(row => row.type === 'user/message').at(-1).seq, sent[0].seq)
-    await assert.rejects(appendConfirmedHandoffs(sessions, persistence, id,
+    await assert.rejects(appendConfirmedHandoffs(sessions, ctx.sessionData, persistence, id,
       { ...pending, phaseReceiptId: 'another-submission' }, confirmed), /submission/)
   } finally {
     await ctx.registry.delete(JsonlSessionPersistence)

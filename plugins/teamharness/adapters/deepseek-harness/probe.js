@@ -14,7 +14,7 @@ function jsonText(result, toolName) {
 async function observedState(ctx, workspace) {
   const prompt = (await ctx.systemPrompt.assemble()).sections.map(section => section.text).join('\n')
   const skillNames = (await ctx.skills.list({ cwd: workspace })).map(skill => skill.name).sort()
-  const toolNames = ctx.tools.schemas().map(tool => tool.name).sort()
+  const toolNames = ctx.tools.getAll().map(tool => tool.name).sort()
   return { prompt, skillNames, toolNames }
 }
 

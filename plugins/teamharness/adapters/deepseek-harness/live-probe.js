@@ -14,7 +14,7 @@ function jsonText(result, toolName) {
 async function waitForTools(ctx) {
   const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
-    const names = ctx.tools.schemas().map(tool => tool.name)
+    const names = ctx.tools.getAll().map(tool => tool.name)
     if (names.includes('mcp__teamharness__message') && names.includes('mcp__teamharness__filesync')) return
     await delay(100)
   }

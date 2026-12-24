@@ -1,11 +1,13 @@
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 // Real DSH filesystem tools; only model capabilities and Core receipts are fixtures.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context, Service } from '@deepseek-ai/cordis'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { Service } from '@deepseek-ai/cordis'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { installTools, executeTool, sessionContext, openSession } from './session-fixture.mjs'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
@@ -29,20 +31,22 @@ class TextModel extends Service {
 for (const identity of [{event_key:'fixture'}, {task_id:'task',team_id:'team'}]) {
   test(`native image capability failure permits a different reader (${identity.event_key ? 'message' : 'task'})`, async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-read-failure-'))
-    const ctx = new Context()
+    const ctx = await sessionContext()
     let scoped
     try {
       await writeFile(join(root,'evidence.txt'),'Browser DOM checks passed')
       for (const plugin of [SystemPrompt, SessionStore, TextModel, Attachments]) await ctx.plugin(plugin).await()
-      await ctx.plugin(ToolRuntime,{mode:'native'}).await()
+      await installTools(ctx)
       await ctx.plugin(SandboxPolicyService,{mode:'workspace-write',workspaceRoot:root}).await()
       await ctx.plugin(LocalSandboxProvider,{}).await()
       await ctx.plugin(SandboxedFileSystem,{cwd:root}).await()
-      const session = ctx.get('sessions').create('read-fixture',{meta:{cwd:root}})
+      await ctx.plugin(WorkingDirectory, { defaultDirectory: root }).await()
+      const { session } = await openSession(ctx, 'read-fixture', root)
       session.append('sandbox/mode',{mode:'workspace-write'})
       session.append('turn/start',{turn:1})
       const agent = {session,options:{provider:'fixture',model:'text-only'}}
       scoped = createScope(ctx,agent)
+      agent.ctx = scoped.ctx
       await scoped.ctx.plugin(filesystemTools).await()
       let pending = false
       const receipts = []
@@ -52,7 +56,7 @@ for (const identity of [{event_key:'fixture'}, {task_id:'task',team_id:'team'}])
         if (action.endsWith('finish_tools')) { receipts.push(...fields.results);pending=false }
       })
       const tools = ctx.get('tools')
-      const call = (name,file) => tools.execute({agent,callId:name,name,arguments:{file_path:join(root,file)},signal:new AbortController().signal})
+      const call = (name,file) => executeTool(tools, {agent,callId:name,name,arguments:{file_path:join(root,file)},signal:new AbortController().signal})
       const missing = await call('task','unused')
       assert.equal(missing.isError,true)
       assert.equal(pending,false,'unknown tool must not open an operation')

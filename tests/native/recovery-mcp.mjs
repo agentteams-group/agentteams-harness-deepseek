@@ -8,8 +8,8 @@ import { join } from 'node:path'
 import { parse } from 'yaml'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 
 test('native Task MCP retains supervisor ownership and credential-file scope after env scrubbing', { timeout: 20000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-recovery-mcp-'))

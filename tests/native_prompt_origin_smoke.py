@@ -11,6 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 
+from messages_fixture import stream_turn
+
 
 class Model(BaseHTTPRequestHandler):
     command = ""
@@ -19,25 +21,19 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        type(self).tool_results.extend(msg for msg in request["messages"] if msg.get("role") == "tool")
+        type(self).tool_results.extend(block for msg in request["messages"]
+                                       for block in msg.get("content", [])
+                                       if isinstance(block, dict) and block.get("type") == "tool_result")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if not type(self).sent_tool and any(tool["function"]["name"] == "bash" for tool in request.get("tools", [])):
+        if not type(self).sent_tool and any(tool.get("name") == "bash" for tool in request.get("tools", [])):
             type(self).sent_tool = True
-            frames = [
-                ({"role": "assistant", "tool_calls": [{"index": 0, "id": "prompt-relay-call", "type": "function",
-                  "function": {"name": "bash", "arguments": json.dumps({"command": type(self).command,
-                  "description": "Save the workspace prompt through AGT"})}}]}, None),
-                ({"tool_calls": [{"index": 0, "id": "", "function": {"arguments": ""}}]}, "tool_calls"),
-            ]
+            stream_turn(self, request["model"], tool=("prompt-relay-call", "bash", {
+                "command": type(self).command, "description": "Save the workspace prompt through AGT",
+            }))
         else:
-            frames = [({"role": "assistant", "content": "PROMPT_SMOKE_DONE"}, "stop")]
-        for delta, reason in frames:
-            response = {"id": "fixture", "object": "chat.completion.chunk", "model": request["model"], "created": 1,
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
-            self.wfile.write(("data: " + json.dumps(response) + "\n\n").encode())
-        self.wfile.write(b"data: [DONE]\n\n")
+            stream_turn(self, request["model"], text="PROMPT_SMOKE_DONE")
 
     def log_message(self, *_):
         pass

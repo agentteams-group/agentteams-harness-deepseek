@@ -82,7 +82,60 @@ export TEAMHARNESS_DSH_MODEL="$(python3 /opt/agentteams/scripts/runtime_env.py m
 # explicit DEEPSEEK_BASE_URL override instead of freezing the initial route.
 
 mkdir -p "${DSH_HOME}"
-cp -a /opt/agentteams/dsh-template/. "${DSH_HOME}/"
+# Preserve controller-installed plugins and profile patches. Only the bundled
+# adapter belongs to the image: stale runner code cannot resume DSH 0.3 sessions.
+python3 - /opt/agentteams/dsh-template "${DSH_HOME}" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+template, home = map(Path, sys.argv[1:])
+adapter = template / 'profiles/headless/node_modules/agentteams-teamharness-dsh'
+for source in template.rglob('*'):
+    target = home / source.relative_to(template)
+    if source.is_dir() and not source.is_symlink():
+        if target.is_symlink():
+            raise RuntimeError(f'Cannot seed a DSH profile through a symlink: {target}')
+        target.mkdir(exist_ok=True)
+    elif source.parent == adapter or not os.path.lexists(target):
+        # Replace the directory entry, never a linked pnpm store file.
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            staged = Path(temp) / source.name
+            shutil.copy2(source, staged, follow_symlinks=False)
+            os.replace(staged, target)
+
+# pnpm refuses to modify an existing installation if HOME now selects a
+# different store. Only migrate the previous image's default hoisted profile.
+profile = home / 'profiles/headless'
+workspace = profile / 'pnpm-workspace.yaml'
+modules = profile / 'node_modules/.modules.yaml'
+old_store = '/root/.local/share/pnpm/store'
+if workspace.is_file() and modules.is_file() and not (workspace.is_symlink() or modules.is_symlink()):
+    config = workspace.read_text()
+    if config.split() == ['packages:', '-', '.', 'nodeLinker:', 'hoisted', 'autoInstallPeers:', 'false']:
+        try:
+            metadata = json.loads(modules.read_text())
+        except ValueError:
+            metadata = {}
+        if isinstance(metadata, dict) and metadata.get('storeDir') == old_store + '/v11':
+            with tempfile.TemporaryDirectory(dir=profile) as temp:
+                staged = Path(temp) / workspace.name
+                # Match the image's offline install policy without overriding
+                # a worker-customized workspace or a custom build argument.
+                defaults = template / 'profiles/headless/pnpm-workspace.yaml'
+                policy = [line for line in defaults.read_text().splitlines()
+                          if line.startswith('minimumReleaseAge: ')]
+                staged.write_text('\n'.join([config.rstrip(), 'storeDir: ' + old_store, *policy, '']))
+                os.replace(staged, workspace)
+PY
+# Keep the legacy file:/tmp/adapter-pack/ spec resolvable for profiles seeded
+# by older images: recreate the scratch location from the stable in-image
+# copy on every startup.
+mkdir -p /tmp/adapter-pack
+cp -f /opt/agentteams/adapter-pack/*.tgz /tmp/adapter-pack/ 2>/dev/null || true
 mkdir -p "${DSH_HOME}/sessions" "${TEAMHARNESS_WORKSPACE}"
 if ! PYTHONPATH=/opt/agentteams/scripts/lib python3 -c 'from task_recovery import enabled; raise SystemExit(not enabled())' && jq -e 'any((.rooms // {})[]; .ready == true)' "${RUNTIME_DIR}/matrix-bridge-state.json" >/dev/null 2>&1; then
     log "Restoring required DeepSeek Harness sessions"

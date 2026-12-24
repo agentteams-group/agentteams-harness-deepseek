@@ -45,7 +45,7 @@ export class MatrixInteractions {
   }
 
   async approval(req, id) {
-    const call = req.agent.session.events.findLast(e => e.type === 'tool/call' && e.data.callId === req.callId)
+    const call = req.agent.session.snapshotEvents().findLast(e => e.type === 'tool/call' && e.data.callId === req.callId)
     const data = {
       version: 1, runtime: 'deepseek-harness', request_id: id,
       reply_format: 'com.agentteams.answer',
@@ -143,7 +143,7 @@ export function installMatrixInteractions(ctx, options) {
   const transport = new MatrixInteractions(options)
   ctx.on('approval/request', (req, next) => {
     if (options.approvalMode === 'allow' && req.reason !== MCP_APPROVAL_REASON) return 'allowed-once'
-    const events = req.agent.session.events
+    const events = req.agent.session.snapshotEvents()
     const decided = new Set(events.filter(e => e.type === 'approval/decided').map(e => e.data.id))
     const asked = events.filter(e => e.type === 'approval/asked' && !decided.has(e.data.id)
       && !transport.approvals.has(e.data.id) && e.data.toolName === req.toolName
@@ -160,6 +160,6 @@ export function installMatrixInteractions(ctx, options) {
       void delivery.catch(error => console.error('Matrix approval receipt:', error.message))
     }
   })
-  ctx.get('userQuestions')?.registerProvider({ ask: req => transport.ask(req) })
+  ctx.on('user-questions/request', req => transport.ask(req))
   return transport
 }

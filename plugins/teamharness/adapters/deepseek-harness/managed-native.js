@@ -14,11 +14,11 @@ export function recoveryCall(action, fields) {
 }
 
 export async function commitMatrixSource(session, event, persistence, eventKey, expected, rpc = recoveryCall) {
-  // load() can return DSH's live session. loadStored() reads and decodes the
-  // committed JSONL (including zstd/packed sessions) from physical storage.
-  const physical = await persistence.loadStored(session.id)
+  // readStoredEvents() opens the stored session read-only and returns its events;
+  // the handle is closed again before the comparison below.
+  const physical = await readStoredEvents(persistence, session.id)
   const row = physical?.events.find(record => record.seq === event.seq)
-  if (physical?.meta.id !== session.id || row?.type !== 'user/message' || !isDeepStrictEqual(row.data, event.data)) {
+  if (!physical || row?.type !== 'user/message' || !isDeepStrictEqual(row.data, event.data)) {
     throw new Error('Missing matching physical DSH user message')
   }
   await rpc('matrix.native.ensure', {
@@ -45,7 +45,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
   const nativeSandboxTools = new Map(['bash', 'write', 'edit'].map(name => [name, tools?.get(name, agent)]))
   const sandboxPolicy = ctx.get?.('sandboxPolicy')
   const terminalMcpFailure = (execution, result) => result?.isError === true
-    && ['MCP_TOOL_RESULT_ERROR', 'MCP_SESSION_EXPIRED', 'MCP_HTTP_ERROR'].includes(result.error?.info?.code) && isManagedMcp(execution)
+    && ['MCP_TOOL_ERROR', 'MCP_TOOL_RESULT_ERROR', 'MCP_SESSION_EXPIRED', 'MCP_HTTP_ERROR'].includes(result.error?.info?.code) && isManagedMcp(execution)
   // A completed local reader can report validation/capability failures as a
   // plain Error. Bind to its native definition rather than parsing the text.
   const terminalReadFailure = (execution, result) => result?.isError === true
@@ -62,16 +62,23 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
   const rejectedArguments = execution => {
     // Resolve in the caller's scope before reserving a durable operation.
     // Never dispatch a guessed alias or infer non-execution from error text.
-    if (tools?.resolveExecution && !execution.signal?.aborted &&
-        !tools.resolveExecution(execution.name, agent, execution.parent !== undefined)) {
-      const matches = tools.schemas(agent).map(tool => tool.name)
+    if (tools?.getAll && !execution.signal?.aborted && !execution.parent &&
+        !tools.get(execution.name, agent)) {
+      const matches = tools.getAll(agent).map(tool => tool.name)
         .filter(name => name.endsWith('__' + execution.name))
       const hint = matches.length === 1 ? ' Check the registered name ' + matches[0] + '.' : ' Check the available tool names.'
       const message = 'Unknown tool ' + execution.name + '. Nothing executed.' + hint
       return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
     }
-    const schema = tools?.get(execution.name, agent)?.parameters
+    const definition = tools?.get(execution.name, agent)
+    let schema = definition?.parameters
     if (!validateArguments || !schema || execution.signal?.aborted) return
+    // rc.4 advertises description to the model but permits its omission at
+    // execution and replay. Keep command and every other constraint intact.
+    if (execution.name === 'bash' && definition === nativeSandboxTools.get('bash') &&
+        Array.isArray(schema.required) && execution.arguments?.description === undefined) {
+      schema = { ...schema, required: schema.required.filter(key => key !== 'description') }
+    }
     let violations
     try {
       violations = validateArguments(schema, execution.arguments, '')
@@ -151,19 +158,12 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
       try {
         let result = await next()
         let code = result?.error?.info?.code
-        const subject = call.name === 'bash' ? 'command' : 'operation'
-        const refusalMessages = sandboxRequest ? [
-          'invalid escalation: sandbox_permissions requires a justification',
-          'invalid escalation: justification is only valid together with sandbox_permissions',
-          'invalid justification: expected a non-empty sentence',
-          `sandbox escalation to "${requestedMode}" is not strictly wider than this call's current "${currentMode}" mode`,
-          `sandbox escalation to "${requestedMode}" requires approval, but no approval service is composed`,
-          `sandbox escalation to "${requestedMode}" requires approval, but the call has no agent to route it through`,
-          `the user rejected escalating this ${subject} to "${requestedMode}"`,
-          `approval for escalating to "${requestedMode}" was cancelled`,
-          `sandbox escalation to "${requestedMode}" requires approval, but no approval channel is available`,
-        ] : []
-        if (!code && refusalMessages.includes(result?.error?.message)) code = 'SANDBOX_ESCALATION_REJECTED'
+        // Core records pre-dispatch sandbox denials under one receipt code.
+        if (sandboxRequest && result?.error?.info?.name === 'SandboxEscalationError' &&
+            ['SANDBOX_ESCALATION_INVALID_ARGUMENT', 'SANDBOX_ESCALATION_UNAVAILABLE',
+             'SANDBOX_ESCALATION_CANCELLED', 'SANDBOX_ESCALATION_REJECTED'].includes(code)) {
+          code = 'SANDBOX_ESCALATION_REJECTED'
+        }
         const refused = result?.isError === true && call.pre_effect_error_codes?.includes(code)
         const mcpFailure = terminalMcpFailure(execution, result)
         const fileFailure = terminalFileFailure(execution, result)
@@ -174,11 +174,6 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
           // outstanding operation still fences the next inference/tool request.
           if (result?.isError && Array.isArray(result.content) && !execution.signal?.aborted) return result
           throw new Error('Native tool result is unconfirmed')
-        }
-        if (code === 'SANDBOX_ESCALATION_REJECTED' && requestedMode === currentMode) {
-          result = { ...result, content: [...result.content, { type: 'text', text:
-            'This call did not execute. To use the existing permissions, omit sandbox_permissions and justification. '
-            + 'Do not request broader access merely to correct this argument.' }] }
         }
         const receipt = { id: call.id, content: result.content, isError: result.isError === true }
         if (mcpFailure || fileFailure || readFailure) receipt.status = 'error'
@@ -200,4 +195,18 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     queue = run.catch(() => {})
     return run
   })
+}
+
+/** Read a stored session's events through the DSH 0.3.0 persistence handles. */
+async function readStoredEvents(persistence, id) {
+  let handle
+  try {
+    handle = await persistence.open(id, 'read')
+    return { events: (await handle.read()).events }
+  } catch (error) {
+    if (error && (error.name === 'SessionPersistenceNotFoundError' || error.code === 'SESSION_PERSISTENCE_NOT_FOUND')) return undefined
+    throw error
+  } finally {
+    if (handle) await handle.close()
+  }
 }

@@ -115,7 +115,12 @@ test('missing or different durable user input prevents native commit', async () 
     assert.ok(fields.native_ref.includes('input'))
     commits++
   }
-  const commit = () => commitMatrixSource({ id:'s' }, row, {loadStored: async () => saved}, 'key', input, rpc)
+  const commit = () => commitMatrixSource({ id:'s' }, row, {
+    open: async () => ({
+      read: async () => ({ events: saved?.events ?? [] }),
+      close: async () => {},
+    }),
+  }, 'key', input, rpc)
   await assert.rejects(commit(), /physical/)
   saved = { meta:{id:'s'}, events:[{...row, data:{...row.data,id:'other'}}] }
   await assert.rejects(commit(), /physical/)
@@ -216,7 +221,7 @@ test('uncertain Task business effects block the next model admission', async () 
 })
 
 
-test('only a native non-widening sandbox denial can settle without an effect', async () => {
+test('only a typed native sandbox denial can settle without an effect', async () => {
   const handlers = {}, agent = {}, bash = {}, receipts = [], calls = []
   let active = bash
   const tools = { get: name => name === 'bash' ? active : undefined }
@@ -227,16 +232,18 @@ test('only a native non-widening sandbox denial can settle without an effect', a
     if (action.endsWith('begin_tools')) { calls.push(fields.calls[0]); return fields.calls[0].id }
     if (action.endsWith('finish_tools')) receipts.push(...fields.results)
   })
-  const message = 'sandbox escalation to "workspace-write" is not strictly wider than this call\'s current "workspace-write" mode'
-  const refused = { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] }
+  const message = 'approval unavailable'
+  const refused = { isError: true, error: { message, info: {
+    name: 'SandboxEscalationError', code: 'SANDBOX_ESCALATION_UNAVAILABLE',
+  } }, content: [{ type: 'text', text: 'Error: ' + message }] }
   const run = (callId, result, signal) => handlers['tools/execute']({ agent, callId, name: 'bash',
-    arguments: { sandbox_permissions: 'workspace-write', justification: 'same mode' }, signal }, async () => result)
+    arguments: { sandbox_permissions: 'danger-full-access', justification: 'wider mode' }, signal }, async () => result)
   await run('refused', refused)
   assert.deepEqual(calls[0].pre_effect_error_codes, ['SANDBOX_ESCALATION_REJECTED'])
   assert.equal(receipts[0]?.effect, 'none')
   assert.equal(receipts[0]?.error_code, 'SANDBOX_ESCALATION_REJECTED')
   // A copied display string, a replaced definition and cancellation remain unknown.
-  await run('display-only', { isError: true, content: refused.content })
+  await run('display-only', { isError: true, error: { message }, content: refused.content })
   active = {}
   await run('shadowed', refused)
   active = bash

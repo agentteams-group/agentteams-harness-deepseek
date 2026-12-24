@@ -12,6 +12,7 @@ import threading
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from messages_fixture import stream_turn
 from matrix_bridge import run_dsh, poll_direct_control
 from bridge_state import BridgeState
 
@@ -29,16 +30,12 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        if not type(self).sent_tool and any(t.get('function', {}).get('name') == 'bash' for t in request.get('tools', [])):
+        if not type(self).sent_tool and any(t.get('name') == 'bash' for t in request.get('tools', [])):
             type(self).sent_tool = True
-            arguments = json.dumps({'command': f'echo $$ > {self.pidfile}; while [ ! -f {self.release} ]; do sleep 0.1; done; touch {self.marker}', 'description': 'Wait for a steering boundary', 'timeout': 40000})
-            delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call-control', 'type': 'function', 'function': {'name': 'bash', 'arguments': arguments}}]}
-            finish = 'tool_calls'
+            arguments = {'command': f'echo $$ > {self.pidfile}; while [ ! -f {self.release} ]; do sleep 0.1; done; touch {self.marker}', 'description': 'Wait for a steering boundary', 'timeout': 40000}
+            stream_turn(self, request['model'], tool=('call-control', 'bash', arguments))
         else:
-            delta, finish = {'role': 'assistant', 'content': 'CONTINUED_OK'}, 'stop'
-        data = {'id': 'control', 'object': 'chat.completion.chunk', 'model': request['model'], 'created': 1,
-                'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
-        self.wfile.write(('data: ' + json.dumps(data) + '\n\ndata: [DONE]\n\n').encode())
+            stream_turn(self, request['model'], text='CONTINUED_OK')
 
     def log_message(self, *_args):
         pass

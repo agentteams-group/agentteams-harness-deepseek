@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { sessionContext, openSession } from './session-fixture.mjs'
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 const { installMatrixInteractions } = await import(process.env.AGENTTEAMS_INTERACTIONS_MODULE
@@ -9,22 +9,22 @@ const { installMatrixInteractions } = await import(process.env.AGENTTEAMS_INTERA
 process.env.AGENTTEAMS_MATRIX_USER_ID = '@worker'
 
 test('Agent automatic mode grants through the native answerer without changing the sandbox', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()
   await ctx.plugin(ApprovalService, { policy: 'ask' }).await()
-  const { effectiveSandboxMode, setSandboxMode } = await import('@deepseek-ai/dsh-sandbox-policy')
+  const { setSandboxMode } = await import('@deepseek-ai/dsh-sandbox-policy')
   const transport = installMatrixInteractions(ctx, {
     url: 'http://matrix.test', token: 'test', room: '!room', sender: '@owner', approvalMode: 'allow',
     request: async () => { throw new Error('Automatic approval must not ask Matrix') },
   })
-  const session = ctx.sessions.create('automatic-mode', { meta: { cwd: '/tmp' } })
+  const { session } = await openSession(ctx, 'automatic-mode', '/tmp')
   setSandboxMode(session, 'workspace-write')
   session.append('turn/start', { turn: 1 })
   const outcome = await ctx.approval.request({ agent: { session }, toolName: 'bash', reason: 'test gate' })
   await transport.flush()
   assert.equal(outcome, 'allowed-once')
-  assert.equal(effectiveSandboxMode(session.events), 'workspace-write')
-  assert.equal(session.events.at(-1).data.outcome, 'allowed-once')
+  assert.equal(session.snapshotEvents().findLast(event => event.type === 'sandbox/mode').data.mode, 'workspace-write')
+  assert.equal(session.snapshotEvents().at(-1).data.outcome, 'allowed-once')
   await ctx.registry.delete(ApprovalService)
   await ctx.registry.delete(SessionStore)
 })
@@ -36,7 +36,7 @@ for (const [action, expected, requester, admin, approvalMode] of [
   ['deny', 'rejected', '@owner', undefined, 'allow'],
 ]) {
   test(`native DSH approval ${action} by ${admin ? 'admin' : 'owner'} ${approvalMode ?? 'default'} gates execution and records the committed receipt`, async () => {
-    const ctx = new Context()
+    const ctx = await sessionContext()
     await ctx.plugin(SessionStore).await()
     await ctx.plugin(ApprovalService, { policy: 'ask' }).await()
     const sent = []
@@ -69,7 +69,7 @@ for (const [action, expected, requester, admin, approvalMode] of [
         } } })
       },
     })
-    const session = ctx.sessions.create('approval-test', { meta: { cwd: '/tmp' } })
+    const { session } = await openSession(ctx, 'approval-test', '/tmp')
     session.append('turn/start', { turn: 1 })
     const outcome = await ctx.approval.request({ agent: { session }, toolName: 'bash', reason: approvalMode === 'allow' ? 'AgentTeams MCP approval policy' : 'test gate' })
     let executed = false
@@ -77,17 +77,17 @@ for (const [action, expected, requester, admin, approvalMode] of [
     await transport.flush()
     assert.equal(outcome, expected)
     assert.equal(executed, action === 'approve')
-    assert.equal(session.events.at(-1).type, 'approval/decided')
-    assert.equal(session.events.at(-1).data.outcome, expected)
+    assert.equal(session.snapshotEvents().at(-1).type, 'approval/decided')
+    assert.equal(session.snapshotEvents().at(-1).data.outcome, expected)
     assert.equal(sent.at(-1)['org.agentteams.approval'].status, action === 'approve' ? 'approved' : 'rejected')
-    assert.equal(sent[0]['org.agentteams.approval'].request_id, session.events.find(e => e.type === 'approval/asked').data.id)
+    assert.equal(sent[0]['org.agentteams.approval'].request_id, session.snapshotEvents().find(e => e.type === 'approval/asked').data.id)
     await ctx.registry.delete(ApprovalService)
     await ctx.registry.delete(SessionStore)
   })
 }
 
 test('native cancellation never grants execution', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()
   await ctx.plugin(ApprovalService, { policy: 'ask' }).await()
   const controller = new AbortController()
@@ -103,7 +103,7 @@ test('native cancellation never grants execution', async () => {
       return Response.json({ next_batch: 'initial' })
     },
   })
-  const session = ctx.sessions.create('cancel-test', { meta: { cwd: '/tmp' } })
+  const { session } = await openSession(ctx, 'cancel-test', '/tmp')
   session.append('turn/start', { turn: 1 })
   assert.equal(await ctx.approval.request({ agent: { session }, toolName: 'bash', signal: controller.signal }), 'cancelled')
   await transport.flush()
@@ -113,7 +113,7 @@ test('native cancellation never grants execution', async () => {
 })
 
 test('native question service receives exact multi-select and custom answers', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(UserQuestionService).await()
   let card
   let syncs = 0
@@ -141,7 +141,7 @@ test('native question service receives exact multi-select and custom answers', a
 })
 
 test('question receipt failure does not discard an accepted native answer', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(UserQuestionService).await()
   let card
   installMatrixInteractions(ctx, {
