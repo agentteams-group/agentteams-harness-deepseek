@@ -139,6 +139,28 @@ class RecoveryTest(unittest.TestCase):
             self.recover()
         self.run.assert_not_called()
 
+    def test_message_submission_recovers_only_the_owned_handoff_without_rerunning(self):
+        self.task.update(status="completed", result_path="shared/tasks/stable/result.md",
+                         submission_id="candidate", task_handoff={"submissionId": "candidate", "awaitingReply": True})
+        self.admitted.add(("team", "stable", 2))
+        checkpoint = self.task["execution"]["checkpoint"]
+        self.assertTrue(matrix_bridge.task_needs_delivery(self.task, checkpoint))
+        for changes in ({"delivery": "delivered"}, {"result": {"key": "old"}},
+                        {"operation": {"state": "started"}}):
+            self.assertFalse(matrix_bridge.task_needs_delivery(self.task, {**checkpoint, **changes}))
+        for changes in ({"status": "in_progress"}, {"submission_id": "other"}, {"result_path": ""},
+                        {"task_handoff": {}}, {"task_handoff": {"submissionId": "candidate"}}):
+            self.assertFalse(matrix_bridge.task_needs_delivery({**self.task, **changes}, checkpoint))
+        self.saved_result("saved report")
+        def claim(snapshot, entry):
+            self.task["execution"]["checkpoint"] = self.pending
+            return {"task": self.task, "saved_result": "saved report"}
+        self.recovery.claim.side_effect = claim
+        self.recover()
+        self.run.assert_not_called()
+        self.client.send_content.assert_called_once()
+        self.recovery.delivered.assert_called_once_with("stable", "team", "$reply")
+
     def test_saved_result_recovery_never_runs_the_model(self):
         self.task.update(status="submitted")
         self.saved_result("saved report")

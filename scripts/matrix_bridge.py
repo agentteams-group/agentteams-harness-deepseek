@@ -801,6 +801,20 @@ class TaskRoomControls:
             self.group.close(status)
 
 
+def task_needs_delivery(task, checkpoint):
+    if checkpoint.get("delivery") == "pending":
+        return True
+    # An amended assignment can submit from a Matrix message turn. That turn
+    # acknowledges the message, but only the Task claim can recover the saved
+    # report and publish the device-bound reply that releases the handoff.
+    handoff = task.get("task_handoff") or {}
+    return bool(task["status"] == "completed" and task.get("result_path")
+                and handoff.get("awaitingReply") is True
+                and task.get("submission_id") and handoff.get("submissionId") == task["submission_id"]
+                and not checkpoint.get("result") and not checkpoint.get("delivery")
+                and (checkpoint.get("operation") or {}).get("state") != "started")
+
+
 def recover_tasks(client, state, worker_name, workspace, timeout_seconds, own_user_id, admitted,
                   *, source_events=(), recovery=None, snapshot=None, on_scan=None, poll_supplements=None):
     from task_recovery import Recovery, RecoveryConflict, enabled
@@ -1701,9 +1715,10 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     execution = task.get("execution") or {}
                     identity = (entry["team_id"], task["task_id"], execution.get("generation"))
                     checkpoint = execution.get("checkpoint") or {}
+                    delivery = task_needs_delivery(task, checkpoint)
                     if (not room or room in running
-                        or (task["status"] in {"submitted", "completed"} and checkpoint.get("delivery") != "pending")
-                        or (identity in admitted and checkpoint.get("delivery") != "pending"
+                        or (task["status"] in {"submitted", "completed"} and not delivery)
+                        or (identity in admitted and not delivery
                             and not any(source["room_id"] == room and source.get("coordination_session", "").startswith(
                                 "coordination-task:" + task["task_id"] + ":") for source in notifications))):
                         continue
