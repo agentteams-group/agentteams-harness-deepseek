@@ -115,7 +115,12 @@ test('missing or different durable user input prevents native commit', async () 
     assert.ok(fields.native_ref.includes('input'))
     commits++
   }
-  const commit = () => commitMatrixSource({ id:'s' }, row, {loadStored: async () => saved}, 'key', input, rpc)
+  const commit = () => commitMatrixSource({ id:'s' }, row, {
+    open: async () => ({
+      read: async () => ({ events: saved?.events ?? [] }),
+      close: async () => {},
+    }),
+  }, 'key', input, rpc)
   await assert.rejects(commit(), /physical/)
   saved = { meta:{id:'s'}, events:[{...row, data:{...row.data,id:'other'}}] }
   await assert.rejects(commit(), /physical/)

@@ -20,9 +20,9 @@ test('native operation logs omit prompts, answers and tool arguments', () => {
 })
 
 test('native tool failure keeps the error and call identity', () => {
-  const result = runtimeRecord({ type: 'tool/result', data: { error: { code: 'E_TOOL' }, message: { content: [{
+  const result = runtimeRecord({ type: 'tool/result', data: { error: { code: 'E_TOOL' }, message: {
     toolCallId: 'one', isError: true, content: [{ type: 'text', text: 'command exited 127' }],
-  }] } } })
+  } } })
   assert.equal(result.fields.status, 'failed')
   assert.equal(result.fields.item_id, 'one')
   assert.equal(result.fields.error, 'command exited 127')

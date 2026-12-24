@@ -18,6 +18,18 @@
   disabled: !!js process.env.DSH_MODEL_API === 'openai-responses'
   config:
     maxTokens: !!js Number(process.env.AGENTTEAMS_MODEL_MAX_TOKENS || 16384)
+    # AgentTeams projects the model through an OpenAI-compatible gateway, not
+    # the public DeepSeek API. Pin the projected base URL in plugin config: a
+    # bare DEEPSEEK_BASE_URL in the container environment is not part of the
+    # trusted launch-environment layer, so the adapter would otherwise fall
+    # back to api.deepseek.com and reject the gateway model name with HTTP 400.
+    baseURL: !!js process.env.DEEPSEEK_BASE_URL || undefined
+    apiKeyEnv: DEEPSEEK_API_KEY
+    # Gateway models are not DeepSeek reasoning deployments: the provider
+    # thinking/reasoning-effort knobs are rejected by the route, so keep the
+    # worker on the plain chat-completions wire shape.
+    thinking: disabled
+    reasoningEffort: off
 
 - id: llm-pi-ai
   disabled: !!js process.env.DSH_MODEL_API !== 'openai-responses'
