@@ -14,8 +14,8 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 FROM node:24-bookworm-slim
 
-ARG DSH_VERSION=0.3.0-rc.2
-ARG NODE_MIN_VERSION=24.22.1
+ARG DSH_VERSION=0.3.0-rc.4
+ARG NODE_MIN_VERSION=24.22.3
 ARG PNPM_STORE_DIR=/opt/agentteams/pnpm-store
 ARG PNPM_MINIMUM_RELEASE_AGE=0
 ARG ADAPTER_PACK_DIR=/opt/agentteams/adapter-pack
@@ -56,7 +56,7 @@ RUN npm install --global "pnpm@11.7.0" \
 # serializer now keeps the call ids of empty tool results, so the 0.1.x shim
 # no longer applies and is dropped on this line.
 
-# rc.2 turns server-returned isError into an untyped exception, losing its terminal origin.
+# Stage large MCP results as workspace files before returning them to DSH.
 COPY scripts/patch-native-mcp.py /opt/agentteams/scripts/patch-native-mcp.py
 RUN python3 /opt/agentteams/scripts/patch-native-mcp.py /opt/agentteams/dsh
 COPY scripts/patch-workspace-prompt.py /opt/agentteams/scripts/patch-workspace-prompt.py
