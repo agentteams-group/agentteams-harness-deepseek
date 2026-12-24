@@ -1,8 +1,7 @@
 """Stage large MCP tool results as workspace files for the DSH worker.
 
-DSH 0.3.0 resolves terminal MCP errors and HTTP failures natively (McpToolError),
-so this patch only re-anchors the AgentTeams file staging hook onto the new
-executor shape.
+Keep typed HTTP responses and confirmed pre-dispatch session refusals distinct
+from an ambiguous connection loss when recording Core receipts.
 """
 import sys
 from pathlib import Path
@@ -10,7 +9,19 @@ from pathlib import Path
 path = Path(sys.argv[1]) / "node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js"
 source = path.read_text()
 
+# The supervisor still reconnects, but Core owns any retry after it records
+# the refused attempt. Never issue a second request under the same receipt.
+retry = 'return await sendAgain(tool.name, error, args, execution, opts.toolCallTimeoutMs);'
+refusal = 'throw error; // AgentTeams owns the retry'
+if source.count(retry) == 1:
+    source = source.replace(retry, refusal)
+else:
+    assert source.count(refusal) == 1, "Revalidate the native MCP retry boundary"
+
 if "function stageMcpFiles(" in source:
+    assert 'super(SESSION_EXPIRED_NOT_RUN, "MCP_SESSION_EXPIRED");' in source
+    assert 'error.status >= 400 ? "MCP_HTTP_ERROR"' in source
+    path.write_text(source)
     print("mcp file staging already present")
     sys.exit(0)
 
@@ -47,4 +58,13 @@ call = 'const parsed = specTypeSchemas.CallToolResult["~standard"].validate(awai
 assert source.count(call) == 1, "Revalidate the native MCP tool result conversion"
 source = source.replace(call, 'const parsed = specTypeSchemas.CallToolResult["~standard"].validate(stageMcpFiles(await options.call(argsObj, exec)));')
 
+# DSH collapses both cases into codes shared with ambiguous transport failures.
+for old, new in [
+    ('super(SESSION_EXPIRED_NOT_RUN, "MCP_SERVER_UNAVAILABLE");',
+     'super(SESSION_EXPIRED_NOT_RUN, "MCP_SESSION_EXPIRED");'),
+    ('code = SDK_ERROR_CODES[error.code] ?? code;',
+     'code = error instanceof SdkHttpError && error.status >= 400 ? "MCP_HTTP_ERROR" : SDK_ERROR_CODES[error.code] ?? code;'),
+]:
+    assert source.count(old) == 1, "Revalidate the DSH MCP error classification"
+    source = source.replace(old, new)
 path.write_text(source)

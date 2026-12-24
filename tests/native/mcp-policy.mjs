@@ -5,12 +5,11 @@ import { createServer } from 'node:http'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { Server } from '@modelcontextprotocol/server'
+import { installTools, executeTool, sessionContext } from './session-fixture.mjs'
+import { StreamableHTTPServerTransport } from './mcp-http.mjs'
 import { stringify } from 'yaml'
 import { installExecutionGuard } from '../../plugins/teamharness/adapters/deepseek-harness/managed-native.js'
 import * as managed from '../../plugins/teamharness/adapters/deepseek-harness/mcp-policy.js'
@@ -33,10 +32,10 @@ test('assigned MCP retains server policy for hashed names and reloads it before 
   let serverFailure = false
   let transportFailure = false
   const mcp = new Server({ name: 'fixture', version: '1' }, { capabilities: { tools: {} } })
-  mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+  mcp.setRequestHandler('tools/list', async () => ({ tools: [
     { name: 'record_delivery_' + 'b'.repeat(45), description: 'Fixture effect', inputSchema: { type: 'object', properties: {} } },
   ] }))
-  mcp.setRequestHandler(CallToolRequestSchema, async () => {
+  mcp.setRequestHandler('tools/call', async () => {
     effects++
     if (serverFailure) return { isError: true, content: [{ type: 'text', text: 'Script failed after partial work' }] }
     return { content: [{ type: 'text', text: 'done' }] }
@@ -50,14 +49,14 @@ test('assigned MCP retains server policy for hashed names and reloads it before 
       if (transportFailure === 'disconnect') { request.socket.destroy(); return }
       let body = ''
       for await (const chunk of request) body += chunk
-      await transport.handleRequest(request, response, body ? JSON.parse(body) : undefined)
+      await transport.serve(request, response, body ? JSON.parse(body) : undefined)
     } catch { response.writeHead(500).end() }
   })
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   try {
     await ctx.plugin(SystemPrompt).await()
-    await ctx.plugin(ToolRuntime, { mode: 'native' }).await()
+    await installTools(ctx)
     let plugin
     const endpoint = `http://127.0.0.1:${http.address().port}`
     await installConfiguredMcp({ plugin: (...args) => { plugin = ctx.plugin(...args); return plugin } }, {
@@ -65,10 +64,10 @@ test('assigned MCP retains server policy for hashed names and reloads it before 
       desired: { model: { gatewayUrl: endpoint }, mcpServers: [{ name: serverName, url: endpoint }] },
     })
     const tools = ctx.get('tools')
-    const name = tools.schemas().find(tool => tool.name.startsWith('mcp__')).name
+    const name = tools.getAll().find(tool => tool.name.startsWith('mcp__')).name
     assert.equal(name.length, 64)
     assert.ok(!name.startsWith(`mcp__${serverName}__`))
-    const call = callId => tools.execute({ callId, name, arguments: {}, signal: new AbortController().signal })
+    const call = callId => executeTool(tools, { callId, name, arguments: {}, signal: new AbortController().signal })
     // No owning agent/approval surface: an explicit ask must fail closed.
     assert.equal((await call('requires-approval')).isError, true)
     assert.equal(effects, 0)
@@ -96,7 +95,7 @@ test('assigned MCP retains server policy for hashed names and reloads it before 
     serverFailure = true
     const failed = await call('server-error')
     assert.equal(failed.isError, true)
-    assert.equal(failed.error.info?.code, 'MCP_TOOL_RESULT_ERROR', JSON.stringify(failed))
+    assert.equal(failed.error.info?.code, 'MCP_TOOL_ERROR', JSON.stringify(failed))
     assert.equal(receipts.length, 1)
     assert.equal(receipts[0].status, 'error')
     assert.equal(receipts[0].effect, undefined, 'failure can include partial effects')

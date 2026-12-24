@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { sessionContext, openSession } from './session-fixture.mjs'
 const { installMatrixInteractions } = await import(process.env.AGENTTEAMS_INTERACTIONS_MODULE
   ?? new URL('../../plugins/teamharness/adapters/deepseek-harness/matrix-interactions.js', import.meta.url).href)
 
 test('native delegation exposes the display label on its progress row', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()
   const sent = []
   const transport = installMatrixInteractions(ctx, {url:'http://matrix.test', token:'test', room:'!task', sender:'@owner',
@@ -15,7 +15,7 @@ test('native delegation exposes the display label on its progress row', async ()
       sent.push(JSON.parse(options.body))
       return Response.json({event_id:'$child'})
     }})
-  const session = ctx.sessions.create('child-progress', {meta:{cwd:'/tmp'}})
+  const { session } = await openSession(ctx, 'child-progress', '/tmp')
   transport.bindProgress(session, 'child-run')
   session.append('tool/call', {turn:1,step:1,callId:'child',name:'subagent',
     arguments:JSON.stringify({description:'扫描目录',prompt:'较长任务说明'})})
@@ -30,7 +30,7 @@ test('native delegation exposes the display label on its progress row', async ()
 })
 
 test('native session tool events publish exact IDs, arguments, results and edits without entering model input', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()
   const sent = []
   const transport = installMatrixInteractions(ctx, {
@@ -40,7 +40,7 @@ test('native session tool events publish exact IDs, arguments, results and edits
       sent.push(JSON.parse(options.body)); return Response.json({event_id: '$' + sent.length})
     },
   })
-  const session = ctx.sessions.create('progress-test', {meta: {cwd: '/tmp'}})
+  const { session } = await openSession(ctx, 'progress-test', '/tmp')
   transport.bindProgress(session, 'deepseek:task:one:1')
   session.append('turn/start', {turn: 1})
   session.append('assistant/message', {turn: 1, step: 1, message: {role: 'assistant', content: [
@@ -89,12 +89,12 @@ test('native session tool events publish exact IDs, arguments, results and edits
   session.append('turn/end', {turn: 4, reason: {kind: 'completed'}})
   await transport.flush()
   assert.deepEqual(sent.at(-1)['org.agentteams.run'].blocks[0], {type: 'end', kind: 'completed', title: '已完成'})
-  assert.ok(!session.events.some(event => event.data?.['org.agentteams.run']))
+  assert.ok(!session.snapshotEvents().some(event => event.data?.['org.agentteams.run']))
   await ctx.registry.delete(SessionStore)
 })
 
 test('progress refuses encrypted rooms and does not reinterpret display failure as a native result', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()
   let sent = 0
   const transport = installMatrixInteractions(ctx, {url:'http://matrix.test', token:'test', room:'!private', sender:'@owner',
@@ -102,17 +102,17 @@ test('progress refuses encrypted rooms and does not reinterpret display failure 
       if (options.method === 'GET') return Response.json({algorithm:'m.megolm.v1.aes-sha2'})
       sent++; return Response.json({event_id:'$leak'})
     }})
-  const session = ctx.sessions.create('encrypted-progress', {meta:{cwd:'/tmp'}})
+  const { session } = await openSession(ctx, 'encrypted-progress', '/tmp')
   transport.bindProgress(session, 'own-run')
   session.append('tool/call', {turn:1,step:1,callId:'private',name:'read',arguments:'{"path":"private.txt"}'})
   await transport.flush()
   assert.equal(sent, 0)
-  assert.equal(session.events.at(-1).type, 'tool/call')
+  assert.equal(session.snapshotEvents().at(-1).type, 'tool/call')
   await ctx.registry.delete(SessionStore)
 })
 
 test('reasoning chunks publish before the message and close on the original event', async () => {
-  const ctx = new Context()
+  const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()
   const sent = []
   const transport = installMatrixInteractions(ctx, {
@@ -122,7 +122,7 @@ test('reasoning chunks publish before the message and close on the original even
       sent.push(JSON.parse(options.body)); return Response.json({event_id: '$' + sent.length})
     },
   })
-  const session = ctx.sessions.create('stream-test', {meta: {cwd: '/tmp'}})
+  const { session } = await openSession(ctx, 'stream-test', '/tmp')
   transport.bindProgress(session, 'deepseek:task:one:1')
   session.append('turn/start', {turn: 1})
   for (const text of ['first', ' second']) {

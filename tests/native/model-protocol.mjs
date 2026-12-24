@@ -17,10 +17,10 @@ test('explicit Responses route uses the native adapter without DeepSeek-only fie
     const adapter = rows.find(row => row.id === 'llm-pi-ai')
     assert.equal(adapter.disabled, false)
     const config = Config(adapter.config)
-    assert.equal(config.providers['agentteams-gateway'].api, 'openai-responses')
-    assert.equal(config.providers['agentteams-gateway'].apiKeyEnv, 'DEEPSEEK_API_KEY')
-    assert.equal(config.providers['agentteams-gateway'].models[0].id, selected.model)
-    assert.equal(config.providers['agentteams-gateway'].thinking, undefined)
+    assert.equal(config.providers.get()['agentteams-gateway'].api, 'openai-responses')
+    assert.equal(config.providers.get()['agentteams-gateway'].apiKeyEnv, 'DEEPSEEK_API_KEY')
+    assert.equal(config.providers.get()['agentteams-gateway'].models[0].id, selected.model)
+    assert.equal(config.providers.get()['agentteams-gateway'].thinking, undefined)
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key]
     Object.assign(process.env, original)
@@ -46,14 +46,16 @@ test('Responses wire keeps optional tool arguments optional with explicit non-st
     const rows = parse(source, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: expression => Function('ctx', 'return (' + expression + ')')({ headlessStartup: { task: 'fixture' } }) }] })
     const route = rows.find(row => row.id === 'llm-pi-ai').config
     route.providers['agentteams-gateway'].models[0].id = 'fixture'
-    const compat = Config(route).providers['agentteams-gateway'].models[0].compat
+    const compat = Config(route).providers.get()['agentteams-gateway'].models[0].compat
     const model = { id: 'fixture', name: 'Fixture', api: 'openai-responses', provider: 'fixture',
       baseUrl: `http://127.0.0.1:${server.address().port}/v1`, reasoning: false, input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 4096, maxTokens: 128 }
     const parameters = { type: 'object', properties: { command: { type: 'string' }, description: { type: 'string' },
       sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'] }, justification: { type: 'string' } }, required: ['command', 'description'] }
-    const context = { messages: [{ role: 'user', content: 'Inspect request serialization', timestamp: 0 }],
-      tools: [{ name: 'bash', description: 'Native-style optional escalation arguments', parameters }] }
+    const context = { messages: [
+      { role: 'system', content: 'Use available tools.', toolsAdded: [{ name: 'bash', description: 'Native-style optional escalation arguments', parameters }] },
+      { role: 'user', content: 'Inspect request serialization', timestamp: 0 },
+    ] }
     for (const current of [model, { ...model, compat }]) {
       const result = await openAIResponsesApi().streamSimple(current, context, { apiKey: 'fixture', maxTokens: 32 }).result()
       assert.equal(result.stopReason, 'error')

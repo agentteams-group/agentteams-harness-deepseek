@@ -137,20 +137,23 @@ export async function savePendingHandoffs(home, sessionId, cwd, phaseReceiptId, 
   await rename(path + '.tmp', path)
 }
 
-export async function appendConfirmedHandoffs(sessions, persistence, id, pending, confirmed) {
+export async function appendConfirmedHandoffs(sessions, sessionData, persistence, id, pending, confirmed) {
   const stored = await readStoredEvents(persistence, id)
   const phase = MessageId(matrixEventMessageId('task-phase:' + pending.phaseReceiptId, 1))
-  if (pending.sessionId !== id || stored?.meta.cwd !== pending.cwd ||
+  if (pending.sessionId !== id || stored?.header.cwd !== pending.cwd ||
       !stored.events.some(row => row.type === 'user/message' && row.data.id === phase &&
-        row.data.source?.plugin === 'agentteams.task-phase')) throw new Error('Native submission does not match the queued handoff')
+        row.data.source?.kind === 'plugin:agentteams.task-phase')) throw new Error('Native submission does not match the queued handoff')
   const messages = confirmed.map(({ receiptId, fact }) => freezeMessage({
     id: MessageId(matrixEventMessageId('task-handoff:' + receiptId, 1)), role: 'user',
     source: { kind: 'plugin:agentteams.task-handoff' }, content: [{ type: 'text', text: fact }] }))
   if (messages.every(message => stored.events.some(row => row.type === 'user/message' &&
     isDeepStrictEqual(row.data, message)))) return
-  const session = sessions.prepare(id, { seed: stored.events, meta: stored.meta, seedSource: 'persistence' })
-  const leave = sessions.enter(session)
+  const data = await sessionData.open(id, { mode: 'write' })
+  let leave
   try {
+    const session = sessions.prepare(data, { mode: 'restore' })
+    await data.flush()
+    leave = sessions.enter(session)
     sessions.announce(session)
     for (const message of messages) {
       const existing = session.snapshotEvents().find(row => row.type === 'user/message' && row.data.id === message.id)
@@ -161,7 +164,9 @@ export async function appendConfirmedHandoffs(sessions, persistence, id, pending
     const saved = await readStoredEvents(persistence, id)
     if (!messages.every(message => saved.events.some(row => row.type === 'user/message' &&
         isDeepStrictEqual(row.data, message)))) throw new Error('Confirmed handoff is not durable')
-  } finally { leave() }
+  } finally {
+    try { leave?.() } finally { await data.close() }
+  }
 }
 
 export async function persistRefreshedInputs(state, agent, sessions, persistence) {
@@ -172,7 +177,7 @@ export async function persistRefreshedInputs(state, agent, sessions, persistence
       content: [{ type: 'text', text: `[Message ${source.eventId}]\n${source.body}` }] })
     let row = agent.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.id === id)
     if (row && !isDeepStrictEqual(row.data, message)) throw new Error('Native refreshed input identity changed')
-    if (!row) row = agent.session.append([['user/message', message, { surfaceOp: 'append' }]])
+    if (!row) row = agent.session.append('user/message', message, { surfaceOp: 'append' })
     await checkpointInput(agent.session, row, { id, eventId: source.eventId, roomId: source.roomId,
       workspace: process.env.HOME, flush: async session => {
         await sessions.flush(session)
@@ -191,7 +196,7 @@ export function bindNativeTaskHistory(state, session) {
   session.deriveMessages = () => {
     const evidence = new Set([state.context.sourceEvent, ...(state.context.sources || []).map(source => source.eventId)]
       .filter(Boolean).map(event => matrixEventMessageId('agentteams-source-v1:' + event, 1)))
-    return derive().filter(message => message.source?.plugin !== 'agentteams.matrix-source' && !evidence.has(message.id))
+    return derive().filter(message => message.source?.kind !== 'plugin:agentteams.matrix-source' && message.source?.plugin !== 'agentteams.matrix-source' && !evidence.has(message.id))
   }
 }
 
@@ -267,7 +272,7 @@ async function readStoredEvents(persistence, id) {
   let handle
   try {
     handle = await persistence.open(id, 'read')
-    return { events: (await handle.read()).events }
+    return { header: handle.header, events: (await handle.read()).events }
   } catch (error) {
     if (error && (error.name === 'SessionPersistenceNotFoundError' || error.code === 'SESSION_PERSISTENCE_NOT_FOUND')) return undefined
     throw error

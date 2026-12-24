@@ -97,7 +97,7 @@ async function run(ctx, config, io, bridge) {
   const lateHandoff = process.env.TEAMHARNESS_DSH_CONFIRMED_HANDOFF
   if (lateHandoff) {
     const { pending, confirmed } = JSON.parse(lateHandoff)
-    await appendConfirmedHandoffs(sessions, ctx.get('sessionPersistence'), config.sessionId, pending, confirmed)
+    await appendConfirmedHandoffs(sessions, ctx.get('sessionData'), ctx.get('sessionPersistence'), config.sessionId, pending, confirmed)
     io.exit(0)
     return
   }
@@ -226,7 +226,7 @@ async function run(ctx, config, io, bridge) {
           event.data.inserted.some(message => message.id === native.id))
         if (!row) throw new Error('Native Matrix source is not durably queued')
       } else if (head?.type === 'system/message') {
-        row = agent.session.append([['user/message', native, { surfaceOp: 'append' }]])
+        row = agent.session.append('user/message', native, { surfaceOp: 'append' })
       } else {
         // DSH writes the protected system head at the first step. A surface
         // node appended before it makes the stored v4 log unreadable on the

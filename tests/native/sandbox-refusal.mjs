@@ -1,10 +1,11 @@
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { installTools, executeTool, sessionContext, openSession } from './session-fixture.mjs'
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
@@ -21,27 +22,29 @@ import { SandboxedFileSystem } from '@deepseek-ai/dsh-fs-sandbox'
 const { installExecutionGuard } = await import(process.env.AGENTTEAMS_MANAGED_NATIVE_MODULE ??
   new URL('../../plugins/teamharness/adapters/deepseek-harness/managed-native.js', import.meta.url).href)
 
-for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justification', 'filesystem-denied', 'unobserved-edit']) for (const tool of outcome === 'filesystem-denied' ? ['write'] : outcome === 'unobserved-edit' ? ['edit'] : ['bash', 'write']) test(`native ${tool} ${outcome} refusal settles without blocking the next call`, async () => {
+for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justification', 'filesystem-denied', 'unobserved-edit']) for (const tool of outcome === 'filesystem-denied' ? ['write'] : outcome === 'unobserved-edit' ? ['edit'] : ['bash', 'write']) test(`native ${tool} ${outcome} request settles without blocking the next call`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-sandbox-refusal-'))
-  const ctx = new Context()
+  const ctx = await sessionContext()
   let scoped
   try {
     await ctx.plugin(SystemPrompt).await()
     await ctx.plugin(SessionStore).await()
     await ctx.plugin(ApprovalService, { policy: 'ask' }).await()
     ctx.on('approval/request', () => outcome)
-    await ctx.plugin(ToolRuntime, { mode: 'native' }).await()
+    await installTools(ctx)
     await ctx.plugin(shellEnvironment).await()
     await ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: root }).await()
     await ctx.plugin(LocalSubprocessRuntime).await()
     await ctx.plugin(LocalSandboxProvider, {}).await()
     await ctx.plugin(SandboxBashExecutor, {}).await()
     await ctx.plugin(SandboxedFileSystem, { cwd: root }).await()
-    const session = ctx.get('sessions').create('sandbox-fixture', { meta: { cwd: root } })
+    await ctx.plugin(WorkingDirectory, { defaultDirectory: root }).await()
+    const { session } = await openSession(ctx, 'sandbox-fixture', root)
     session.append('sandbox/mode', { mode: 'workspace-write' })
     session.append('turn/start', { turn: 1 })
     const agent = { session }
     scoped = createScope(ctx, agent)
+    agent.ctx = scoped.ctx
     await scoped.ctx.plugin(bashTools).await()
     await scoped.ctx.plugin(filesystemTools).await()
     let pending = false
@@ -55,7 +58,7 @@ for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justificat
       if (action.endsWith('finish_tools')) { receipts.push(...fields.results); pending = false }
     })
     const tools = ctx.get('tools')
-    const run = (callId, corrected = false) => tools.execute({ agent, callId, name: tool,
+    const run = (callId, corrected = false) => executeTool(tools, { agent, callId, name: tool,
       arguments: { ...(tool === 'bash' ? { command: 'printf touched > must-not-exist.txt', description: 'Write a fixture file' }
         : tool === 'edit' ? { file_path: join(root, 'missing.txt'), old_string: 'before', new_string: 'after' }
         : { file_path: outcome === 'filesystem-denied' && !corrected ? join('/etc', 'must-not-exist-' + root.split('/').at(-1)) : join(root, 'must-not-exist.txt'), content: 'touched' }),
@@ -63,6 +66,15 @@ for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justificat
           sandbox_permissions: outcome === 'same-mode' ? 'workspace-write' : 'danger-full-access', justification: outcome === 'empty-justification' ? '' : 'Exercise a non-widening native request' }) },
       signal: new AbortController().signal })
     const refused = await run('refused')
+    // DSH 0.3 treats the current mode as a no-op permission request.
+    if (outcome === 'same-mode') {
+      assert.equal(refused.isError, false, JSON.stringify(refused))
+      assert.equal(await readFile(join(root, 'must-not-exist.txt'), 'utf8'), 'touched')
+      assert.equal(receipts.length, 1)
+      assert.equal(receipts[0].isError, false)
+      assert.equal(receipts[0].effect, undefined)
+      return
+    }
     assert.equal(refused.isError, true, JSON.stringify(refused))
     if (['filesystem-denied', 'unobserved-edit'].includes(outcome)) {
       assert.equal(refused.error.info.name, 'FsError')
@@ -78,11 +90,9 @@ for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justificat
       assert.equal(receipts.length, 2)
       return
     }
-    assert.equal(refused.error.message, outcome === 'empty-justification' ? 'invalid justification: expected a non-empty sentence' : outcome === 'same-mode'
-      ? 'sandbox escalation to "workspace-write" is not strictly wider than this call\'s current "workspace-write" mode'
-      : outcome === 'rejected' ? `the user rejected escalating this ${tool === 'bash' ? 'command' : 'operation'} to "danger-full-access"`
+    assert.equal(refused.error.message, outcome === 'empty-justification' ? 'invalid justification: expected a non-empty sentence'
+      : outcome === 'rejected' ? `the user rejected escalating this ${tool === 'bash' ? 'command' : 'operation'} to "danger-full-access"; it stays denied, so stop and explain instead of working around it`
       : 'sandbox escalation to "danger-full-access" requires approval, but no approval channel is available')
-    if (outcome === 'same-mode') assert.ok(refused.content.some(block => block.text?.includes('omit sandbox_permissions')))
     await assert.rejects(readFile(join(root, 'must-not-exist.txt')), { code: 'ENOENT' })
     assert.equal(receipts[0]?.effect, 'none')
     assert.equal(receipts[0]?.error_code, 'SANDBOX_ESCALATION_REJECTED')

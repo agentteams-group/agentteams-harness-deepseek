@@ -6,12 +6,11 @@ import { randomUUID, createHash } from 'node:crypto'
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { Server } from '@modelcontextprotocol/server'
+import { installTools, executeTool, sessionContext } from './session-fixture.mjs'
+import { StreamableHTTPServerTransport } from './mcp-http.mjs'
 import { stringify } from 'yaml'
 import { installExecutionGuard } from '../../plugins/teamharness/adapters/deepseek-harness/managed-native.js'
 import { installConfiguredMcp } from '../../plugins/teamharness/adapters/deepseek-harness/configured-mcp.js'
@@ -30,8 +29,8 @@ test('an expired session is reinitialized and the rejected call never executes t
   async function newSession() {
     initialized++
     const server = new Server({name:'fixture',version:'1'}, {capabilities:{tools:{}}})
-    server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:[{name:'navigate',description:'Local fixture navigation',inputSchema:{type:'object',properties:{}}}]}))
-    server.setRequestHandler(CallToolRequestSchema,async()=>{effects++;return {content:[{type:'image',mimeType:'image/png',data:file.toString('base64')}]}})
+    server.setRequestHandler('tools/list',async()=>({tools:[{name:'navigate',description:'Local fixture navigation',inputSchema:{type:'object',properties:{}}}]}))
+    server.setRequestHandler('tools/call',async()=>{effects++;return {content:[{type:'image',mimeType:'image/png',data:file.toString('base64')}]}})
     const transport = new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID()})
     servers.push(server);await server.connect(transport)
     return transport
@@ -45,24 +44,24 @@ test('an expired session is reinitialized and the rejected call never executes t
       if (id && !transport) {if(message?.method==='tools/call')rejected++;response.writeHead(404).end('Session not found');return}
       if (!transport && message?.method==='initialize')transport=await newSession()
       if (!transport) {response.writeHead(400).end();return}
-      await transport.handleRequest(request,response,message)
+      await transport.serve(request,response,message)
       if(transport.sessionId)sessions.set(transport.sessionId,transport)
     } catch {if(!response.headersSent)response.writeHead(500);response.end()}
   })
   await new Promise(resolve=>http.listen(0,'127.0.0.1',resolve))
-  const ctx=new Context()
+  const ctx=await sessionContext()
   let plugin
   try {
-    await ctx.plugin(SystemPrompt).await();await ctx.plugin(ToolRuntime,{mode:'native'}).await()
+    await ctx.plugin(SystemPrompt).await();await installTools(ctx)
     const endpoint=`http://127.0.0.1:${http.address().port}`
     await installConfiguredMcp({plugin:(...args)=>{plugin=ctx.plugin(...args);return plugin}},{desired:{model:{gatewayUrl:endpoint},mcpServers:[{name:'browser',url:endpoint}]}})
-    const tools=ctx.get('tools'), name=tools.schemas().find(t=>t.name.startsWith('mcp__')).name
+    const tools=ctx.get('tools'), name=tools.getAll().find(t=>t.name.startsWith('mcp__')).name
     let pending=false
     installExecutionGuard(ctx,undefined,{event_key:'fixture'},async()=>{},(action,fields)=>{
       if(action.endsWith('begin_tools')){assert.equal(pending,false);pending=true;return fields.calls[0].id}
       if(action.endsWith('finish_tools')){receipts.push(fields.results[0]);pending=false}
     },()=>false,execution=>isManagedMcpTool(tools.get(execution.name,execution.agent)))
-    const call=callId=>tools.execute({callId,name,arguments:{},signal:new AbortController().signal})
+    const call=callId=>executeTool(tools, {callId,name,arguments:{},signal:new AbortController().signal})
     const first = await call('first')
     assert.equal(first.isError, false);assert.equal(effects,1)
     const staged = JSON.parse(first.content[0].text).localFile

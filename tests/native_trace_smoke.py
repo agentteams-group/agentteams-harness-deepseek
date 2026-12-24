@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Actual packaged SDK model/tool spans to a local OTLP receiver; synthetic data only."""
 import json
+from messages_fixture import stream_turn
 import os
 from pathlib import Path
 import shutil
@@ -25,7 +26,7 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             return
-        assert self.path == '/chat/completions', self.path
+        assert self.path == '/v1/messages', self.path
         request = json.loads(data)
         if type(self).task_phase:
             assert 'SECRET_RAW_TRANSPORT_SNAPSHOT_MUST_STAY_NATIVE' not in json.dumps(request.get('messages', []))
@@ -38,28 +39,23 @@ class Endpoint(BaseHTTPRequestHandler):
         tools = request.get('tools', [])
         if tools:
             assert request.get('max_tokens') == 32768, request.get('max_tokens')
-            assert any(t.get('function', {}).get('name') == 'mcp__teamharness__task' for t in tools), tools
+            assert any(t.get('name') == 'mcp__teamharness__task' for t in tools), tools
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
+        model = request['model']
         if type(self).output_limit:
-            delta, finish = {'role': 'assistant', 'reasoning_content': 'TRUNCATED_REASONING_FIXTURE'}, 'length'
+            stream_turn(self, model, thinking='TRUNCATED_REASONING_FIXTURE', truncated=True)
         elif type(self).task_phase and tools:
             type(self).phase_calls += 1
-            delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call-task-submit', 'type': 'function',
-                'function': {'name': 'mcp__teamharness__task', 'arguments': json.dumps({'action': 'submit', 'taskId': 'own', 'summary': 'fixture'})}}]}
-            finish = 'tool_calls'
-        elif not type(self).called_tool and any(t.get('function', {}).get('name') == 'read' for t in tools):
+            stream_turn(self, model, tool=('call-task-submit', 'mcp__teamharness__task',
+                {'action': 'submit', 'taskId': 'own', 'summary': 'fixture'}))
+        elif not type(self).called_tool and any(t.get('name') == 'read' for t in tools):
             type(self).called_tool = True
-            delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call-trace-read', 'type': 'function',
-                'function': {'name': 'read', 'arguments': json.dumps({'file_path': str(self.fixture_file)})}}]}
-            finish = 'tool_calls'
+            stream_turn(self, model, tool=('call-trace-read', 'read', {'file_path': str(self.fixture_file)}))
         else:
-            delta, finish = {'role': 'assistant', 'content': 'TRACE_FIXTURE_OK', 'reasoning_content': 'TRACE_REASONING_FIXTURE'}, 'stop'
-        chunk = {'id': 'trace-fixture', 'object': 'chat.completion.chunk', 'created': 1, 'model': request['model'],
-            'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}],
-            'usage': {'prompt_tokens': 14, 'prompt_cache_hit_tokens': 3, 'completion_tokens': 5, 'total_tokens': 19}}
-        self.wfile.write(('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode())
+            stream_turn(self, model, text='TRACE_FIXTURE_OK', thinking='TRACE_REASONING_FIXTURE')
+
     def log_message(self, *_args):
         pass
 
@@ -166,19 +162,32 @@ with tempfile.TemporaryDirectory() as temporary:
                 'kind': 'task_assigned', 'id': 'b' * 32, 'task_id': 'own', 'main_task_id': 'main',
                 'project_id': '', 'delivery_id': 'dispatch'}}})
         seed = """import { Context } from '@deepseek-ai/cordis';
-import { SessionStore } from '@deepseek-ai/dsh-session';
-import { JsonlSessionPersistence } from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { freezeMessage, MessageId } from '@deepseek-ai/dsh-llm';
 import { matrixEventMessageId } from '/opt/agentteams/dsh-template/profiles/headless/node_modules/agentteams-teamharness-dsh/message-id.js';
 const ctx=new Context();
+await ctx.plugin(SessionData).await();
 await ctx.plugin(SessionStore).await();
 await ctx.plugin(JsonlSessionPersistence,{root:process.argv[1]+'/sessions',compression:'zstd'}).await();
 const sessions=ctx.get('sessions');
-const session=sessions.create('opaque-task-fixture',{meta:{cwd:process.argv[2]}});
+const data=await ctx.sessionData.create('opaque-task-fixture',{cwd:process.argv[2]});
+const session=sessions.prepare(data,{mode:'create'});
+await data.flush();
+const leave=sessions.enter(session);
+sessions.announce(session);
+// Reproduce an interrupted turn with the protected system head required by DSH 0.3.
+session.append('turn/start',{turn:1});
+session.append('step/start',{turn:1,step:1});
+session.append('system/message',{turn:1,step:1,message:freezeMessage({
+  id:MessageId('fixture-head'),role:'system',content:[],source:{kind:'system-prompt',sections:[]}
+})},{surfaceOp:'append'});
 session.append('user/message',freezeMessage({id:MessageId(matrixEventMessageId('agentteams-source-v1:$native-task-source',1)),
-role:'user',source:{kind:'plugin',plugin:'agentteams.matrix-source'},
+role:'user',source:{kind:'plugin:agentteams.matrix-source'},
 content:[{type:'text',text:'SECRET_RAW_TRANSPORT_SNAPSHOT_MUST_STAY_NATIVE'}]}),{surfaceOp:'append'});
 await sessions.flush(session);
+leave();await data.close();
 await ctx.registry.delete(JsonlSessionPersistence);await ctx.registry.delete(SessionStore);
 """
         seeded = subprocess.run(['node', '--input-type=module', '-e', seed, str(home), str(output)],
@@ -206,7 +215,7 @@ process.stdout.write(JSON.stringify(lines));"""
         readback = subprocess.run(['node', '-e', decode, str(home)], capture_output=True, text=True, check=True)
         records = json.loads(readback.stdout)
         assert any(record.get('type') == 'turn/end' and record['data']['reason']['kind'] == 'completed' for record in records), records
-        assert any(record.get('type') == 'user/message' and record['data'].get('source', {}).get('plugin') == 'agentteams.task-phase' for record in records), records
+        assert any(record.get('type') == 'user/message' and record['data'].get('source', {}).get('kind') == 'plugin:agentteams.task-phase' for record in records), records
         assert any(record.get('type') == 'tool/result' for record in records), records
         assert any(record.get('type') == 'user/message' and
                    'SECRET_RAW_TRANSPORT_SNAPSHOT_MUST_STAY_NATIVE' in str(record.get('data')) for record in records)
