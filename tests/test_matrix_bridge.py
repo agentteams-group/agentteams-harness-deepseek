@@ -588,7 +588,7 @@ class RoomSessionContinuationTest(unittest.TestCase):
                         run_dsh('continue', Path(directory), 30, session_id='session-model', resume=True, event_id='$model', attempt=1)
                         env = mocked_run.call_args.kwargs['env']
                         self.assertEqual(env['TEAMHARNESS_DSH_MODEL'], model)
-                        self.assertEqual(env.get('DSH_MODEL_API'), 'openai-responses' if model == 'gpt-6.3-astra' else None)
+                        self.assertEqual(env.get('DSH_MODEL_API'), 'openai-responses' if model == 'gpt-6.3-astra' else (None if explicit else 'openai-completions'))
                         self.assertEqual(env['DEEPSEEK_BASE_URL'], explicit or gateway + '/v1')
 
     def test_room_session_is_restored_after_bridge_restart(self):

@@ -8,35 +8,31 @@
 - id: agent-default-model
   config:
     provider: !!js >-
-      process.env.DSH_MODEL_API === 'openai-responses' ? 'agentteams-gateway' : 'deepseek-official'
+      ['openai-responses', 'openai-completions'].includes(process.env.DSH_MODEL_API) ? 'agentteams-gateway' : 'deepseek-official'
     model: !!js process.env.TEAMHARNESS_DSH_MODEL || 'deepseek-v4-flash'
 
 # DSH's native 256k output default exceeds common gateway model limits.
 # Use the existing AgentTeams output budget override for reasoning models.
 # This caps each reply, without reducing the model's input context window.
 - id: llm-deepseek
-  disabled: !!js process.env.DSH_MODEL_API === 'openai-responses'
+  disabled: !!js >-
+    ['openai-responses', 'openai-completions'].includes(process.env.DSH_MODEL_API)
   config:
     maxTokens: !!js Number(process.env.AGENTTEAMS_MODEL_MAX_TOKENS || 16384)
-    # AgentTeams projects the model through an OpenAI-compatible gateway, not
-    # the public DeepSeek API. Pin the projected base URL in plugin config: a
-    # bare DEEPSEEK_BASE_URL in the container environment is not part of the
-    # trusted launch-environment layer, so the adapter would otherwise fall
-    # back to api.deepseek.com and reject the gateway model name with HTTP 400.
+    # An explicit native endpoint must support the Messages API.
     baseURL: !!js process.env.DEEPSEEK_BASE_URL || undefined
     apiKeyEnv: DEEPSEEK_API_KEY
-    # Gateway models are not DeepSeek reasoning deployments: the provider
-    # thinking/reasoning-effort knobs are rejected by the route, so keep the
-    # worker on the plain chat-completions wire shape.
     thinking: disabled
     reasoningEffort: off
 
 - id: llm-pi-ai
-  disabled: !!js process.env.DSH_MODEL_API !== 'openai-responses'
+  disabled: !!js >-
+    !['openai-responses', 'openai-completions'].includes(process.env.DSH_MODEL_API)
   config:
     providers:
       agentteams-gateway:
-        api: openai-responses
+        api: !!js >-
+          process.env.DSH_MODEL_API === 'openai-completions' ? 'openai-completions' : 'openai-responses'
         baseURL: !!js process.env.DEEPSEEK_BASE_URL
         apiKeyEnv: DEEPSEEK_API_KEY
         defaultMaxTokens: !!js Number(process.env.AGENTTEAMS_MODEL_MAX_TOKENS || 16384)

@@ -497,10 +497,13 @@ def run_dsh(
     projection = worker_environment(Path(runtime_path), environment.get("AGENTTEAMS_WORKER_NAME", "")) if runtime_path else {}
     if projection:
         environment.update(projection)
-    if runtime_path and "DEEPSEEK_BASE_URL" not in projection:
+    projected_gateway = "DEEPSEEK_BASE_URL" in projection
+    if runtime_path and not projected_gateway:
         model, gateway = desired_model(Path(runtime_path))
         if model:
             environment["TEAMHARNESS_DSH_MODEL"] = model
+        projected_gateway = not environment.get("DEEPSEEK_BASE_URL") and bool(
+            gateway or environment.get("AGENTTEAMS_AI_GATEWAY_URL"))
         environment["DEEPSEEK_BASE_URL"] = deepseek_base_url(
             environment.get("DEEPSEEK_BASE_URL", ""),
             environment.get("AGENTTEAMS_AI_GATEWAY_URL", ""), gateway,
@@ -508,6 +511,9 @@ def run_dsh(
     # The native DeepSeek adapter sends provider-specific thinking options that GPT rejects.
     if environment.get("TEAMHARNESS_DSH_MODEL", "").rsplit("/", 1)[-1].lower().startswith("gpt-"):
         environment.setdefault("DSH_MODEL_API", "openai-responses")
+    elif projected_gateway:
+        # Core projects OpenAI routes. Native DSH 0.3 uses /v1/messages.
+        environment.setdefault("DSH_MODEL_API", "openai-completions")
     environment.pop("AGENTTEAMS_WORKER_GATEWAY_KEY", None)
     environment.update(
         {

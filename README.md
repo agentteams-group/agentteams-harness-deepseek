@@ -75,8 +75,10 @@ Live Kubernetes checks in `tests/k8s_lifecycle_smoke.ps1` and
 unit/image smoke tests do not claim to verify that live environment.
 
 Managed gateway models whose alias starts with `gpt-` default to the Responses
-API. Other models keep the DeepSeek default. Set `DSH_MODEL_API` explicitly to
-override the default. With `DSH_MODEL_API=openai-responses`, the managed profile
-uses the installed `dsh-llm-pi-ai` adapter and its projected gateway credential.
+API. Other projected gateway models use Chat Completions. The managed profile
+uses `dsh-llm-pi-ai` for both routes. Set `DSH_MODEL_API` to `openai-responses`
+or `openai-completions` to select one explicitly. Native DeepSeek endpoints
+use the Messages API in DSH 0.3. If you set `DEEPSEEK_BASE_URL` directly for a
+Chat Completions server, also set `DSH_MODEL_API=openai-completions`.
 
 Task turns have no implicit one-hour Harness deadline. Set `AGENTTEAMS_DSH_TASK_TIMEOUT_SECONDS` only when you explicitly want a wall-clock limit. Temporary Controller unavailability during control polling defers that lookup; a confirmed stop, ownership change or configured timeout still terminates and reaps the owned native process group.

@@ -3,7 +3,28 @@
 from pathlib import Path
 import sys
 
-provider = Path(sys.argv[1]) / "node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js"
+packages = Path(sys.argv[1]) / "node_modules/@deepseek-ai"
+# Gateway routes use pi-ai. Replace the placeholder in its private outbound
+# context, without putting the workspace prompt in the native session log.
+gateway = packages / "dsh-llm-pi-ai/lib/index.js"
+source = gateway.read_text()
+if "agentteams.workspace-prompt" not in source:
+    entry = "function piContext(systemPrompt, options, messages) {"
+    if source.count(entry) != 1:
+        raise SystemExit("Revalidate the pi-ai workspace prompt conversion")
+    source = source.replace(entry, entry + """
+    const prompt = globalThis[Symbol.for("agentteams.workspace-prompt")];
+    if (prompt !== undefined) {
+        const fill = text => typeof text === "string"
+            ? text.replaceAll("[AgentTeams workspace prompt slot]", () => prompt) : text;
+        systemPrompt = fill(systemPrompt);
+        messages = messages.map(message => message.role === "system"
+            ? { ...message, content: fill(message.content) } : message);
+    }
+""")
+    gateway.write_text(source)
+
+provider = packages / "dsh-llm-deepseek/lib/index.js"
 source = provider.read_text()
 
 if "agentteams.workspace-prompt" in source:
