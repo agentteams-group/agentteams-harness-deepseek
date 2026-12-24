@@ -24,6 +24,12 @@ source /opt/agentteams/scripts/lib/agentteams-env.sh
 
 WORKER_NAME="${AGENTTEAMS_WORKER_NAME:?AGENTTEAMS_WORKER_NAME is required}"
 WORKER_HOME="${AGENTTEAMS_WORKER_HOME:-/root/agentteams-fs/agents/${WORKER_NAME}}"
+# The signed native turn runs under a separate uid that cannot traverse /root.
+if [[ -n "${AGENTTEAMS_DSH_PROMPT_ORIGIN_SIGNER:-}" ]]; then
+    export HOME="${AGENTTEAMS_WORKER_HOME:-/home/agentteams}"
+    export MC_CONFIG_DIR="${MC_CONFIG_DIR:-${HOME}/.mc}"
+    WORKER_HOME="${HOME}"
+fi
 RUNTIME_DIR="${WORKER_HOME}/runtime"
 RUNTIME_CONFIG="${RUNTIME_DIR}/runtime.yaml"
 REMOTE_WORKER="${AGENTTEAMS_STORAGE_PREFIX%/}/agents/${WORKER_NAME}"
