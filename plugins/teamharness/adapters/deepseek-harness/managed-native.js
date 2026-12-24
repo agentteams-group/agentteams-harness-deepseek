@@ -70,8 +70,15 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
       const message = 'Unknown tool ' + execution.name + '. Nothing executed.' + hint
       return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
     }
-    const schema = tools?.get(execution.name, agent)?.parameters
+    const definition = tools?.get(execution.name, agent)
+    let schema = definition?.parameters
     if (!validateArguments || !schema || execution.signal?.aborted) return
+    // rc.4 advertises description to the model but permits its omission at
+    // execution and replay. Keep command and every other constraint intact.
+    if (execution.name === 'bash' && definition === nativeSandboxTools.get('bash') &&
+        Array.isArray(schema.required) && execution.arguments?.description === undefined) {
+      schema = { ...schema, required: schema.required.filter(key => key !== 'description') }
+    }
     let violations
     try {
       violations = validateArguments(schema, execution.arguments, '')

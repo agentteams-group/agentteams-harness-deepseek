@@ -8,7 +8,7 @@ import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import { installTools, executeTool, sessionContext, openSession } from './session-fixture.mjs'
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { SandboxBashExecutor } from '@deepseek-ai/dsh-bash-sandbox'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
@@ -22,7 +22,7 @@ import { SandboxedFileSystem } from '@deepseek-ai/dsh-fs-sandbox'
 const { installExecutionGuard } = await import(process.env.AGENTTEAMS_MANAGED_NATIVE_MODULE ??
   new URL('../../plugins/teamharness/adapters/deepseek-harness/managed-native.js', import.meta.url).href)
 
-for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justification', 'filesystem-denied', 'unobserved-edit']) for (const tool of outcome === 'filesystem-denied' ? ['write'] : outcome === 'unobserved-edit' ? ['edit'] : ['bash', 'write']) test(`native ${tool} ${outcome} request settles without blocking the next call`, async () => {
+for (const outcome of ['omitted-description', 'same-mode', 'rejected', 'unavailable', 'empty-justification', 'filesystem-denied', 'unobserved-edit']) for (const tool of outcome === 'omitted-description' ? ['bash'] : outcome === 'filesystem-denied' ? ['write'] : outcome === 'unobserved-edit' ? ['edit'] : ['bash', 'write']) test(`native ${tool} ${outcome} request settles without blocking the next call`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-sandbox-refusal-'))
   const ctx = await sessionContext()
   let scoped
@@ -56,8 +56,21 @@ for (const outcome of ['same-mode', 'rejected', 'unavailable', 'empty-justificat
         return fields.calls[0].id
       }
       if (action.endsWith('finish_tools')) { receipts.push(...fields.results); pending = false }
-    })
+    }, undefined, undefined, validateJsonSchemaValue)
     const tools = ctx.get('tools')
+    if (outcome === 'omitted-description') {
+      const call = args => executeTool(tools, { agent, callId: 'bash-fixture', name: 'bash',
+        arguments: args, signal: new AbortController().signal })
+      const invalid = await call({})
+      assert.equal(invalid.isError, true)
+      assert.equal(receipts.length, 0)
+      assert.equal(pending, false)
+      const result = await call({ command: 'printf ok > ran-once' })
+      assert.equal(result.isError, false, JSON.stringify(result))
+      assert.equal(await readFile(join(root, 'ran-once'), 'utf8'), 'ok')
+      assert.equal(receipts.length, 1)
+      return
+    }
     const run = (callId, corrected = false) => executeTool(tools, { agent, callId, name: tool,
       arguments: { ...(tool === 'bash' ? { command: 'printf touched > must-not-exist.txt', description: 'Write a fixture file' }
         : tool === 'edit' ? { file_path: join(root, 'missing.txt'), old_string: 'before', new_string: 'after' }
