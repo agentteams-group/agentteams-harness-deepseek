@@ -83,6 +83,12 @@ RUN mkdir -p /opt/agentteams/dsh-template/profiles/headless "$PNPM_STORE_DIR" "$
     && grep -q "file:${ADAPTER_PACK_DIR}/" /opt/agentteams/dsh-template/profiles/headless/package.json \
     && grep -q "${PNPM_STORE_DIR}/v11" /opt/agentteams/dsh-template/profiles/headless/node_modules/.modules.yaml
 
+# Retained 0.1.x profiles record this absolute store path. Reuse the image's
+# populated store so offline plugin changes can resolve adapter dependencies.
+RUN if [ "$PNPM_STORE_DIR" != /root/.local/share/pnpm/store ]; then \
+        mkdir -p /root/.local/share/pnpm && ln -sT "$PNPM_STORE_DIR" /root/.local/share/pnpm/store; \
+    fi && test -d /root/.local/share/pnpm/store/v11
+
 COPY scripts/deepseek-harness-worker-entrypoint.sh /opt/agentteams/scripts/deepseek-harness-worker-entrypoint.sh
 COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
 COPY scripts/agentteams-dsh /usr/local/bin/agentteams-dsh
