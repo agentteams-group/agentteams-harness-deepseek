@@ -24,6 +24,12 @@ class Model(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({'content': self.server.prompt, 'etag': 'fixture'}).encode())
             return
+        if self.path.startswith('/api/v1/tasks/room-context?'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{}')
+            return
         self.send_error(405)
 
     def mcp(self, body):
@@ -109,7 +115,6 @@ def compare():
         plugin = Path('/opt/agentteams/plugins/teamharness')
         config = root / 'runtime.yaml'
         config.write_text((plugin / 'adapters/deepseek-harness/fixtures/runtime.yaml').read_text()
-                          .replace('role: worker', 'role: standalone')
                           .replace('desired:', f'desired:\n  promptSource: workspace-v1\n  mcpServers:\n    - name: fixture\n      url: http://127.0.0.1:{server.server_port}/mcp'))
         env = dict(os.environ, HOME=temp, DSH_HOME=str(home), AGENTTEAMS_PLUGIN_DIR=str(plugin),
                    TEAMHARNESS_RUNTIME_CONFIG=str(config), TEAMHARNESS_WORKSPACE=str(workspace),
@@ -126,6 +131,9 @@ def compare():
             current = dict(env, TEAMHARNESS_DSH_SESSION_ID='upgrade-' + name,
                            TEAMHARNESS_MATRIX_EVENT_ID='$' + name + ('-again' if resume else ''),
                            TEAMHARNESS_DSH_RESUME=str(resume).lower())
+            current['TEAMHARNESS_NATIVE_TASK_CONTEXT'] = json.dumps({
+                'role': 'worker', 'meta': {'room_id': current['TEAMHARNESS_MATRIX_ROOM_ID'],
+                'sender_id': '@human:test', 'event_id': current['TEAMHARNESS_MATRIX_EVENT_ID']}})
             result = subprocess.run(['agentteams-dsh', 'Run the local fixture and reply DONE.'],
                                     cwd=workspace, env=current, capture_output=True, text=True, timeout=60)
             assert result.returncode == 0, result.stderr[-1500:]
