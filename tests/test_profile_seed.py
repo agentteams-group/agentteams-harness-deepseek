@@ -126,6 +126,27 @@ class DeepSeekHarnessProfileSeedTest(unittest.TestCase):
             self.assertEqual(old_store.read_text(), "legacy")
             self.assertEqual((custom / "index.js").read_text(), "installed")
 
+    def test_legacy_pnpm_store_survives_worker_home_change(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            template = root / "dsh-template/profiles/headless"
+            template.mkdir(parents=True)
+            (template / "pnpm-workspace.yaml").write_text("minimumReleaseAge: 0\n")
+            profile = root / "worker-home/.dsh/profiles/headless"
+            (profile / "node_modules").mkdir(parents=True)
+            workspace = profile / "pnpm-workspace.yaml"
+            defaults = "packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n"
+            workspace.write_text(defaults)
+            (profile / "node_modules/.modules.yaml").write_text(
+                '{"storeDir": "/root/.local/share/pnpm/store/v11"}'
+            )
+            self._run_seed(root)
+            self._run_seed(root)
+            self.assertEqual(workspace.read_text(), defaults + "storeDir: /root/.local/share/pnpm/store\nminimumReleaseAge: 0\n")
+            workspace.write_text(defaults + "storeDir: /custom\n")
+            self._run_seed(root)
+            self.assertEqual(workspace.read_text(), defaults + "storeDir: /custom\n")
+
     def test_seed_repairs_missing_profile(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)
