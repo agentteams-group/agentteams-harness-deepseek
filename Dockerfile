@@ -15,11 +15,11 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 FROM node:24-bookworm-slim
 
 ARG DSH_VERSION=0.3.0-rc.4
-ARG NODE_MIN_VERSION=24.22.3
+ARG NODE_MIN_VERSION=24.24.0
 ARG PNPM_STORE_DIR=/opt/agentteams/pnpm-store
 ARG PNPM_MINIMUM_RELEASE_AGE=0
 ARG ADAPTER_PACK_DIR=/opt/agentteams/adapter-pack
-# Reject a stale/floating Node or a non-24 major, and enforce the 2026-10-21 floor.
+# Reject a stale/floating Node or a non-24 major, and enforce the 2026-12-09 security floor.
 # The base tag is floating; use docker build --pull to refresh it.
 RUN node -e 'const requiredMajor=24; const [a,b,c]=process.versions.node.split(".").map(Number); const [x,y,z]=process.argv[1].split(".").map(Number); if (a!==requiredMajor || a<x || (a===x&&b<y) || (a===x&&b===y&&c<z)) { console.error(`Node ${process.versions.node} is not Node ${requiredMajor}.x >= ${process.argv[1]}`); process.exit(1) }' "${NODE_MIN_VERSION}"
 
