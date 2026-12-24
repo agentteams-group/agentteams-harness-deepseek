@@ -104,6 +104,28 @@ class DeepSeekHarnessProfileSeedTest(unittest.TestCase):
                 "storeDir: /image\n",
             )
 
+    def test_seed_updates_bundled_runner_without_overwriting_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            modules = Path("profiles/headless/node_modules")
+            adapter = modules / "agentteams-teamharness-dsh"
+            template = root / "dsh-template" / adapter
+            template.mkdir(parents=True)
+            (template / "runner.js").write_text("current")
+            home = root / "worker-home/.dsh"
+            (home / adapter).mkdir(parents=True)
+            old_store = root / "old-store"
+            old_store.write_text("legacy")
+            os.link(old_store, home / adapter / "runner.js")
+            custom = home / modules / "worker-plugin"
+            custom.mkdir()
+            (custom / "index.js").write_text("installed")
+            self._run_seed(root)
+            self._run_seed(root)
+            self.assertEqual((home / adapter / "runner.js").read_text(), "current")
+            self.assertEqual(old_store.read_text(), "legacy")
+            self.assertEqual((custom / "index.js").read_text(), "installed")
+
     def test_seed_repairs_missing_profile(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)

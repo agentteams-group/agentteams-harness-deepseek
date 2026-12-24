@@ -82,14 +82,30 @@ export TEAMHARNESS_DSH_MODEL="$(python3 /opt/agentteams/scripts/runtime_env.py m
 # explicit DEEPSEEK_BASE_URL override instead of freezing the initial route.
 
 mkdir -p "${DSH_HOME}"
-# Seed the profile idempotently instead of overwriting it: the profile's own
-# manifest (package.json / cordis.yml / node_modules) is the source of truth
-# for profile-level plugin state. A blanket template copy on every startup
-# silently reverts any install/remove performed since the last start, turning
-# the controller's apply-restart semantics (install -> restart -> in effect)
-# into install -> restart -> gone. cp -an seeds missing template files while
-# leaving everything the worker already owns untouched.
-cp -an /opt/agentteams/dsh-template/. "${DSH_HOME}/"
+# Preserve controller-installed plugins and profile patches. Only the bundled
+# adapter belongs to the image: stale runner code cannot resume DSH 0.3 sessions.
+python3 - /opt/agentteams/dsh-template "${DSH_HOME}" <<'PY'
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+template, home = map(Path, sys.argv[1:])
+adapter = template / 'profiles/headless/node_modules/agentteams-teamharness-dsh'
+for source in template.rglob('*'):
+    target = home / source.relative_to(template)
+    if source.is_dir() and not source.is_symlink():
+        if target.is_symlink():
+            raise RuntimeError(f'Cannot seed a DSH profile through a symlink: {target}')
+        target.mkdir(exist_ok=True)
+    elif source.parent == adapter or not os.path.lexists(target):
+        # Replace the directory entry, never a linked pnpm store file.
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            staged = Path(temp) / source.name
+            shutil.copy2(source, staged, follow_symlinks=False)
+            os.replace(staged, target)
+PY
 # Keep the legacy file:/tmp/adapter-pack/ spec resolvable for profiles seeded
 # by older images: recreate the scratch location from the stable in-image
 # copy on every startup.
