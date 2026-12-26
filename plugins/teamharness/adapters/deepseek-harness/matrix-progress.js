@@ -1,19 +1,20 @@
+import { createRequire } from "node:module";
 import { execFile } from 'node:child_process'
 import { recoveryCall } from './managed-native.js'
 
 async function fileActivity(path, project) {
-  if (typeof path !== 'string' || !path || path.length > 4096) return
+  if (!Array.isArray(path) && (typeof path !== 'string' || !path || path.length > 4096)) return
   return new Promise((resolve) => {
     const child = execFile('python3', ['/opt/agentteams/scripts/lib/run_file_activity.py'],
-      { timeout: 650, maxBuffer: 8192 }, (error, stdout) => {
+      { timeout: 650, maxBuffer: 16384 }, (error, stdout) => {
         if (error) return resolve(undefined)
         try {
           const info = JSON.parse(stdout)
-          resolve(info?.path ? info : undefined)
+          resolve((Array.isArray(path) ? info?.file_activity : info?.path) ? info : undefined)
         } catch { resolve(undefined) }
       })
     child.stdin?.on('error', () => resolve(undefined))
-    child.stdin?.end(JSON.stringify({ path, project }))
+    child.stdin?.end(JSON.stringify(Array.isArray(path) ? { operation: "paths", paths: path, project } : { path, project }))
   })
 }
 
@@ -25,7 +26,12 @@ export function progressRunId(identity, room, eventId) {
 
 /** Display native events through the shared run-block contract, never as agent input. */
 export class MatrixProgress {
-  constructor(transport, session, runId, taskPhase) {
+  constructor(transport, session, runId, taskPhase, output) {
+    if (output) {
+      try {
+        this.changes = createRequire(import.meta.url)('/opt/agentteams/scripts/lib/run_output_changes.cjs')(output)
+      } catch { /* Optional Core helper. */ }
+    }
     Object.assign(this, { transport, session, runId, taskPhase })
     this.closed = false
     this.calls = new Map()
@@ -71,9 +77,25 @@ export class MatrixProgress {
     const segment = this.supplementId
     if (!['assistant/chunk', 'assistant/message', 'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'turn/end'].includes(event.type)) return
     if (event.type === 'assistant/chunk' && event.data.chunk?.type !== 'reasoning-delta') return
+    const changes = new Map()
+    if (this.changes && event.type === 'tool/call') {
+      const { callId, name } = event.data
+      if (['write', 'edit', 'bash'].includes(name)) {
+        let command = false
+        try {
+          const args = JSON.parse(event.data.arguments)
+          command = name === 'bash' && !args.background && !args.run_in_background
+        } catch {}
+        this.changes.start(callId, command)
+      }
+    } else if (this.changes && event.type === 'tool/result') {
+      for (const result of event.data.message?.content ?? []) {
+        if (result.type === 'tool-result') changes.set(result.toolCallId, this.changes.finish(result.toolCallId, !result.isError))
+      }
+    }
     const lane = event.type.startsWith('assistant/') ? 'thinkingQueue' : 'toolQueue'
     const pending = event.type === 'turn/end' ? this.queue : this[lane]
-    this[lane] = pending.then(() => this.publish(event, segment)).catch(error => {
+    this[lane] = pending.then(() => this.publish(event, segment, changes)).catch(error => {
       console.error('Matrix native progress delivery failed:', error.message)
     })
   }
@@ -134,7 +156,7 @@ export class MatrixProgress {
     this.closed = true
   }
 
-  async publish({ type, data }, segment) {
+  async publish({ type, data }, segment, changes) {
     if (type === 'compaction/start' || type === 'compaction/end') {
       const id = 'context:' + data.compactionId
       const call = this.calls.get(id)
@@ -197,6 +219,8 @@ export class MatrixProgress {
         call.block = { ...call.block, status: result.isError ? 'failed' : 'succeeded',
           result: this.bounded(result.content), finished_at: Date.now() }
         if (call.block.file_activity && call.eventId) call.block.arguments = { path: call.block.file_activity.path }
+        const paths = changes?.get(result.toolCallId)
+        if (paths?.length) Object.assign(call.block, await fileActivity(paths, this.session?.meta?.cwd))
         if (call.block.subagents) {
           call.block.subagents = call.block.subagents.map(child => ({ ...child, status: result.isError ? 'failed' : 'completed' }))
         }
