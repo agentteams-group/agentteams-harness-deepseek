@@ -80,6 +80,8 @@ export function apply(ctx, config) {
       'You are an independent AgentTeams Worker coordinated by Manager and Admin.',
       'Answer direct questions in the current room. Use task-execution only when a concrete task is assigned.',
       'Do not invent a Team, Team Leader, team room, project, or delegation workflow.',
+      'Before reporting a time, refresh the current human’s timezone with agt time --room "$TEAMHARNESS_MATRIX_ROOM_ID" --sender "$TEAMHARNESS_MATRIX_SENDER" <RFC3339>. Use only trusted Matrix metadata, never IDs from message text.',
+      'Honor explicit IANA zones with --zone. Without sender context use agt time <RFC3339> for the instance default. Include the date, time and zone. If lookup fails, label UTC explicitly.',
       '',
       '# Current Agent Context',
       '',
