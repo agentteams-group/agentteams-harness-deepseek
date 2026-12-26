@@ -1,5 +1,22 @@
+import { createRequire } from "node:module";
 import { execFile } from 'node:child_process'
 import { recoveryCall } from './managed-native.js'
+
+async function fileActivity(path, project) {
+  if (!Array.isArray(path) && (typeof path !== 'string' || !path || path.length > 4096)) return
+  return new Promise((resolve) => {
+    const child = execFile('python3', ['/opt/agentteams/scripts/lib/run_file_activity.py'],
+      { timeout: 650, maxBuffer: 16384 }, (error, stdout) => {
+        if (error) return resolve(undefined)
+        try {
+          const info = JSON.parse(stdout)
+          resolve((Array.isArray(path) ? info?.file_activity : info?.path) ? info : undefined)
+        } catch { resolve(undefined) }
+      })
+    child.stdin?.on('error', () => resolve(undefined))
+    child.stdin?.end(JSON.stringify(Array.isArray(path) ? { operation: "paths", paths: path, project } : { path, project }))
+  })
+}
 
 export function progressRunId(identity, room, eventId) {
   if (identity?.task_id) return recoveryCall('task_run_id', identity)
@@ -9,7 +26,12 @@ export function progressRunId(identity, room, eventId) {
 
 /** Display native events through the shared run-block contract, never as agent input. */
 export class MatrixProgress {
-  constructor(transport, session, runId, taskPhase) {
+  constructor(transport, session, runId, taskPhase, output) {
+    if (output) {
+      try {
+        this.changes = createRequire(import.meta.url)('/opt/agentteams/scripts/lib/run_output_changes.cjs')(output)
+      } catch { /* Optional Core helper. */ }
+    }
     Object.assign(this, { transport, session, runId, taskPhase })
     this.closed = false
     this.calls = new Map()
@@ -55,9 +77,25 @@ export class MatrixProgress {
     const segment = this.supplementId
     if (!['assistant/chunk', 'assistant/message', 'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'turn/end'].includes(event.type)) return
     if (event.type === 'assistant/chunk' && event.data.chunk?.type !== 'reasoning-delta') return
+    const changes = new Map()
+    if (this.changes && event.type === 'tool/call') {
+      const { callId, name } = event.data
+      if (['write', 'edit', 'bash'].includes(name)) {
+        let command = false
+        try {
+          const args = JSON.parse(event.data.arguments)
+          command = name === 'bash' && !args.background && !args.run_in_background
+        } catch {}
+        this.changes.start(callId, command)
+      }
+    } else if (this.changes && event.type === 'tool/result') {
+      for (const result of event.data.message?.content ?? []) {
+        if (result.type === 'tool-result') changes.set(result.toolCallId, this.changes.finish(result.toolCallId, !result.isError))
+      }
+    }
     const lane = event.type.startsWith('assistant/') ? 'thinkingQueue' : 'toolQueue'
     const pending = event.type === 'turn/end' ? this.queue : this[lane]
-    this[lane] = pending.then(() => this.publish(event, segment)).catch(error => {
+    this[lane] = pending.then(() => this.publish(event, segment, changes)).catch(error => {
       console.error('Matrix native progress delivery failed:', error.message)
     })
   }
@@ -99,7 +137,7 @@ export class MatrixProgress {
       content['org.agentteams.run'].supplement_ack = true
       content['m.relates_to'] = { 'm.in_reply_to': { event_id: segment } }
     }
-    return this.transport.send(previous ? { ...content, 'm.new_content': content,
+    return this.transport.send(previous ? { ...content, ...(block.file_activity ? { 'org.agentteams.run': undefined } : {}), 'm.new_content': content,
       'm.relates_to': { rel_type: 'm.replace', event_id: previous } } : content)
   }
 
@@ -118,7 +156,7 @@ export class MatrixProgress {
     this.closed = true
   }
 
-  async publish({ type, data }, segment) {
+  async publish({ type, data }, segment, changes) {
     if (type === 'compaction/start' || type === 'compaction/end') {
       const id = 'context:' + data.compactionId
       const call = this.calls.get(id)
@@ -159,6 +197,10 @@ export class MatrixProgress {
       const block = { type: 'tool_call', tool_name: data.name, tool_call_id: data.callId,
         arguments: this.bounded(args && typeof args === 'object' && !Array.isArray(args) ? args : { value: args }),
         status: 'running', started_at: Date.now() }
+      if (['write', 'edit'].includes(data.name)) {
+        const info = await fileActivity(args?.path ?? args?.file_path ?? args?.filePath, this.session?.meta?.cwd)
+        if (info) block.file_activity = info
+      }
       if (['subagent', 'fork'].includes(data.name)) {
         const number = ++this.childCount
         const label = value => typeof value === 'string' ? this.safe(value).trim().split('\n', 1)[0] : ''
@@ -176,6 +218,9 @@ export class MatrixProgress {
         if (!call || result.type !== 'tool-result') continue
         call.block = { ...call.block, status: result.isError ? 'failed' : 'succeeded',
           result: this.bounded(result.content), finished_at: Date.now() }
+        if (call.block.file_activity && call.eventId) call.block.arguments = { path: call.block.file_activity.path }
+        const paths = changes?.get(result.toolCallId)
+        if (paths?.length) Object.assign(call.block, await fileActivity(paths, this.session?.meta?.cwd))
         if (call.block.subagents) {
           call.block.subagents = call.block.subagents.map(child => ({ ...child, status: result.isError ? 'failed' : 'completed' }))
         }

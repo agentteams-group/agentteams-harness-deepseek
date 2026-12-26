@@ -187,7 +187,8 @@ async function run(ctx, config, io, bridge) {
     bindNativeTaskHistory(publicTask, agent.session)
     if (!process.env.TEAMHARNESS_LEADER_REPLY && !['assistant_digest', 'task_persist'].includes(frame?.meta.teamharness_coordination?.kind)) {
       interactions?.bindProgress(agent.session, progressRunId(identity, process.env.TEAMHARNESS_MATRIX_ROOM_ID, config.eventId),
-        Boolean(identity?.task_id || frame?.meta.teamharness_coordination))
+        Boolean(identity?.task_id || frame?.meta.teamharness_coordination),
+        publicTask?.context.execution ? publicTask.context.context.outputDirectory : undefined)
     }
     await agent.whenIdle()
     // Reconcile explicitly selected platform permissions on resumed sessions too.

@@ -125,8 +125,8 @@ export class MatrixInteractions {
     }
   }
 
-  bindProgress(session, runId, taskPhase = false) {
-    this.progress = new MatrixProgress(this, session, runId, taskPhase)
+  bindProgress(session, runId, taskPhase = false, output) {
+    this.progress = new MatrixProgress(this, session, runId, taskPhase, output)
   }
 
   approvals = new Map()
