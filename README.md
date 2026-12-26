@@ -37,6 +37,21 @@ make build
 make smoke
 ```
 
+The DSH worker template also ships the pinned ReMe memory plugin
+(`@agentscope-ai/reme-dsh-plugin` 0.1.3, built from ReMe commit `0f2f6734`).
+Its tarball is not committed; the build receives it through the `remeplugin`
+BuildKit context. Point `REME_PLUGIN_CONTEXT` at the directory containing
+`agentscope-ai-reme-dsh-plugin-0.1.3-dsh030rc2.tgz` (SHA-256
+`eff0a48689c0752ada3ad3da607e294e38734f86c3eaac59f886cdd09201d0e9`); the
+Makefile default matches the AgentTeamGuide build workspace. The Dockerfile
+verifies that checksum, installs the plugin into the headless template profile
+next to the TeamHarness adapter, and asserts its bundle and resolved
+`reme-memory-scope`/`reme-memory` rows are present.
+
+```sh
+make build REME_PLUGIN_CONTEXT=/abs/path/to/artifacts
+```
+
 Unit tests need Python 3.11+ and Node.js 22+ and use no model credentials.
 The image smoke test runs the real packaged DSH CLI with a deterministic
 local model fixture, including tool execution and session continuation.

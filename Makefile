@@ -6,8 +6,14 @@ PLATFORMS ?= linux/amd64,linux/arm64
 AT_SOURCE ?= https://github.com/agentscope-ai/AgentTeams.git\#$(AT_REF)
 SHARED_CONTEXT ?= $(AT_SOURCE):shared/lib
 TEAMHARNESS_CONTEXT ?= $(AT_SOURCE):plugins/teamharness
+# Uncommitted ReMe plugin bundle: @agentscope-ai/reme-dsh-plugin 0.1.3,
+# built from ReMe commit 0f2f6734. The directory must contain
+# agentscope-ai-reme-dsh-plugin-0.1.3-dsh030rc2.tgz
+# (SHA-256 eff0a48689c0752ada3ad3da607e294e38734f86c3eaac59f886cdd09201d0e9).
+# The default matches the AgentTeamGuide build workspace; override it elsewhere.
+REME_PLUGIN_CONTEXT ?= $(abspath $(CURDIR)/../../../../artifacts)
 DOCKER_BUILD_ARGS ?=
-BUILD_ARGS = --build-context agentteams=$(AT_SOURCE) --build-context shared=$(SHARED_CONTEXT) --build-context teamharness=$(TEAMHARNESS_CONTEXT) --build-arg DSH_VERSION=$(DSH_VERSION) $(DOCKER_BUILD_ARGS)
+BUILD_ARGS = --build-context agentteams=$(AT_SOURCE) --build-context shared=$(SHARED_CONTEXT) --build-context teamharness=$(TEAMHARNESS_CONTEXT) --build-context remeplugin=$(REME_PLUGIN_CONTEXT) --build-arg DSH_VERSION=$(DSH_VERSION) $(DOCKER_BUILD_ARGS)
 
 .PHONY: test build push smoke
 test:

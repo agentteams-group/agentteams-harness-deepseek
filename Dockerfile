@@ -74,14 +74,32 @@ COPY plugins/teamharness/adapters/deepseek-harness/ /opt/agentteams/plugins/team
 # Keep the adapter tarball at a stable path inside the image instead of deleting
 # it: the template profile records that path in package.json, and deleting the
 # tarball makes every later whole-tree re-resolution fail with ENOENT.
-RUN mkdir -p /opt/agentteams/dsh-template/profiles/headless "$PNPM_STORE_DIR" "${ADAPTER_PACK_DIR}" \
+#
+# The ReMe memory plugin is not committed: the Makefile passes the directory
+# holding the pinned tarball as the BuildKit named context `remeplugin`
+# (REME_PLUGIN_CONTEXT). Provenance: agentscope-ai/ReMe commit 0f2f6734,
+# @agentscope-ai/reme-dsh-plugin 0.1.3. The checksum pins the tested tarball.
+ARG REME_PLUGIN_VERSION=0.1.3
+ARG REME_PLUGIN_FILE=agentscope-ai-reme-dsh-plugin-0.1.3-dsh030rc2.tgz
+ARG REME_PLUGIN_SHA256=eff0a48689c0752ada3ad3da607e294e38734f86c3eaac59f886cdd09201d0e9
+COPY --from=remeplugin ${REME_PLUGIN_FILE} ${ADAPTER_PACK_DIR}/
+RUN echo "${REME_PLUGIN_SHA256}  ${ADAPTER_PACK_DIR}/${REME_PLUGIN_FILE}" | sha256sum -c - \
+    && mkdir -p /opt/agentteams/dsh-template/profiles/headless "$PNPM_STORE_DIR" "${ADAPTER_PACK_DIR}" \
     && printf 'packages:\n  - "."\nnodeLinker: hoisted\nautoInstallPeers: false\nstoreDir: %s\nminimumReleaseAge: %s\n' "$PNPM_STORE_DIR" "$PNPM_MINIMUM_RELEASE_AGE" > /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
     && DSH_HOME=/opt/agentteams/dsh-template pnpm --dir /opt/agentteams/plugins/teamharness/adapters/deepseek-harness pack --pack-destination "${ADAPTER_PACK_DIR}" \
-    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add "${ADAPTER_PACK_DIR}"/*.tgz \
+    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add "${ADAPTER_PACK_DIR}"/agentteams-teamharness-dsh-*.tgz \
+    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add "${ADAPTER_PACK_DIR}/${REME_PLUGIN_FILE}" \
     && cmp /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/managed-native.js /opt/agentteams/dsh-template/profiles/headless/node_modules/agentteams-teamharness-dsh/managed-native.js \
     && grep -q "storeDir: ${PNPM_STORE_DIR}" /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
     && grep -q "file:${ADAPTER_PACK_DIR}/" /opt/agentteams/dsh-template/profiles/headless/package.json \
-    && grep -q "${PNPM_STORE_DIR}/v11" /opt/agentteams/dsh-template/profiles/headless/node_modules/.modules.yaml
+    && grep -q "${PNPM_STORE_DIR}/v11" /opt/agentteams/dsh-template/profiles/headless/node_modules/.modules.yaml \
+    && jq -e '.dependencies | has("@agentscope-ai/reme-dsh-plugin")' /opt/agentteams/dsh-template/profiles/headless/package.json >/dev/null \
+    && jq -e '(.dsh.profile.bundles // []) | index("@agentscope-ai/reme-dsh-plugin") != null' /opt/agentteams/dsh-template/profiles/headless/package.json >/dev/null \
+    && test "$(jq -r .version /opt/agentteams/dsh-template/profiles/headless/node_modules/@agentscope-ai/reme-dsh-plugin/package.json)" = "${REME_PLUGIN_VERSION}" \
+    && DSH_HOME=/opt/agentteams/dsh-template dsh --profile headless --dump-config > /tmp/headless-config.yml \
+    && grep -q 'id: reme-memory-scope' /tmp/headless-config.yml \
+    && grep -q 'id: reme-memory' /tmp/headless-config.yml \
+    && rm -f /tmp/headless-config.yml
 
 # Retained 0.1.x profiles record this absolute store path. Reuse the image's
 # populated store so offline plugin changes can resolve adapter dependencies.
@@ -120,5 +138,8 @@ RUN printf '#!/bin/sh\nexec /opt/venv/agentteams/bin/python3 /opt/agentteams/hea
     && chmod 0755 /opt/agentteams/harness-health
 
 ENV AGENTTEAMS_WORKER_SKILL_HOT_RELOAD=1
-LABEL io.agentteams.harness.prompt-source="workspace-v1"
+LABEL io.agentteams.harness.prompt-source="workspace-v1" \
+      io.agentteams.reme-plugin.version="0.1.3" \
+      io.agentteams.reme-plugin.source="agentscope-ai/ReMe@0f2f6734" \
+      io.agentteams.reme-plugin.sha256="eff0a48689c0752ada3ad3da607e294e38734f86c3eaac59f886cdd09201d0e9"
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/agentteams/scripts/deepseek-harness-worker-entrypoint.sh"]
