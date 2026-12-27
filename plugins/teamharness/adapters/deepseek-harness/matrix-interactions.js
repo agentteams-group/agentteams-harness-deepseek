@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { MatrixProgress } from './matrix-progress.js'
 export const MCP_APPROVAL_REASON = 'AgentTeams MCP approval policy'
 
@@ -23,8 +24,24 @@ export class MatrixInteractions {
     return response.json()
   }
 
-  send(content) {
-    return this.api(`/rooms/${encodeURIComponent(this.room)}/send/m.room.message/${randomUUID()}`, content)
+  send(content, txn = randomUUID()) {
+    return this.api(`/rooms/${encodeURIComponent(this.room)}/send/m.room.message/${txn}`, content)
+  }
+
+  async sendReceipt(content) {
+    // Retry only the terminal PUT. Matrix deduplicates a lost acknowledgement
+    // by transaction ID, without repeating the question or tool decision.
+    const txn = randomUUID()
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.send(content, txn)
+      } catch (error) {
+        const transient = error instanceof TypeError || error.status === 408 ||
+          (error.status >= 500 && error.status < 600)
+        if (!transient || attempt >= 2) throw error
+        await delay(250 * 2 ** attempt)
+      }
+    }
   }
 
   async wait(content, accept, signal) {
@@ -79,7 +96,7 @@ export class MatrixInteractions {
     this.approvals.delete(id)
     const status = this.expiredApprovals.delete(id) ? 'expired'
       : { 'allowed-once': 'approved', rejected: 'rejected', cancelled: 'cancelled', unavailable: 'cancelled' }[outcome]
-    await this.send({ msgtype: 'm.text', body: `Approval ${status}`, [KEY]: { ...data, status } })
+    await this.sendReceipt({ msgtype: 'm.text', body: `Approval ${status}`, [KEY]: { ...data, status } })
   }
 
   async ask(req) {
@@ -119,7 +136,7 @@ export class MatrixInteractions {
       status = error?.name === 'TimeoutError' ? 'expired' : 'cancelled'
       throw error
     } finally {
-      await this.send({ msgtype: 'm.text', body: `Question ${status}`,
+      await this.sendReceipt({ msgtype: 'm.text', body: `Question ${status}`,
         'org.agentteams.run': { version: '1', blocks: [{ type: 'confirmation', tool_name: 'ask_human',
           confirmation_id: id, status }] } }).catch(error => console.error('Matrix question receipt:', error.message))
     }
