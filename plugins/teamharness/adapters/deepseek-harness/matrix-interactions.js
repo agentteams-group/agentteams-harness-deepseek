@@ -102,8 +102,9 @@ export class MatrixInteractions {
       if (answer.responses.length !== req.questions.length) return
       const answers = []
       for (const question of req.questions) {
-        const response = answer.responses.find(r => r.id === question.id)
-        if (answer.responses.filter(r => r?.id === question.id).length !== 1) return
+        const matches = answer.responses.filter(r => r?.id === question.id)
+        if (matches.length !== 1) return
+        const [response] = matches
         if (!response || !Array.isArray(response.selected) || new Set(response.selected).size !== response.selected.length
           || (!question.multiSelect && response.selected.length > 1)) return
         if (response.selected.some(value => !question.options?.some(o => o.label === value))) return
