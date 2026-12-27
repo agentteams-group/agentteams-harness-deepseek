@@ -1442,6 +1442,31 @@ def managed_rooms(client, payload, rooms, own, transport):
     return actual
 
 
+class DirectBatch:
+    """Keep controls and discovered DM policy together across the next long poll."""
+
+    def __init__(self, sources, rooms, agents):
+        self.controls = tuple(e for e in sources if e["intent"] == "control")
+        self.rooms = rooms.copy()
+        self.agents = frozenset(agents)
+
+    def poll(self, client, active, own, steer, accepted):
+        for event in self.controls:
+            control = event.get("execution_control") or {}
+            if (control.get("agent_id") != own or control.get("run_id") != active["event_id"]
+                    or event["room_id"] != active["room_id"] or event["sender"] != active["sender"]
+                    or event["event_id"] in accepted or not direct_member(client, event, own, self.rooms, self.agents)):
+                continue
+            if control.get("action") == "stop":
+                execution_status(client, active, "stopping")
+                return True
+            if control.get("action") == "steer" and not event["native_committed"] and steer(event):
+                # The native adapter commits the source. Do not resend while
+                # the next sync still contains the previous pending row.
+                accepted.add(event["event_id"])
+        return False
+
+
 def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, stop):
     import yaml
     from task_recovery import Recovery, RecoveryConflict
@@ -1576,21 +1601,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
 
     sources = ()
 
-    def direct_controls(active, steer):
-        for event in sources:
-            control = event.get("execution_control") or {}
-            if (event["intent"] != "control" or control.get("agent_id") != own
-                    or control.get("run_id") != active["event_id"] or event["room_id"] != active["room_id"]
-                    or event["sender"] != active["sender"] or not direct_member(client, event, own, rooms, agents)):
-                continue
-            if control.get("action") == "stop":
-                execution_status(client, active, "stopping")
-                return True
-            if control.get("action") == "steer" and not event["native_committed"]:
-                # The native adapter commits the supplementary source itself.
-                # The active message's checkpoint may belong to a tool batch.
-                steer(event)
-        return False
+    direct_batch = DirectBatch((), {}, ())
 
     def task_inputs(task, team, steer):
         from runtime_control import task_supplement, admit_native_supplement, retire_native_supplement
@@ -1627,16 +1638,17 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
         trace_event("runtime.ready", evidence="matrix_sync_and_task_scan")
         reported_ready = True
 
-    def run_message(source):
+    def run_message(source, batch):
         if not TOPICS.enter(source["room_id"]):
             return
         try:
-            process_message(source)
+            process_message(source, batch)
         finally:
             TOPICS.leave(source["room_id"])
 
-    def process_message(source):
-        direct = direct_member(client, source, own, rooms, agents)
+    def process_message(source, batch):
+        accepted = set()
+        direct = direct_member(client, source, own, batch.rooms, batch.agents)
         directory = workspace / ".rooms" / hashlib.sha256(source["room_id"].encode()).hexdigest()
         directory.mkdir(parents=True, exist_ok=True)
         origin = prompt_inputs.take(source) if prompt_inputs and source["room_id"] == prompt_room else ""
@@ -1644,7 +1656,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
             trace_event("prompt.origin", event_id=source["event_id"], current_matrix_input=bool(origin))
         recover_message(client, matrix, sessions, source, own, agents, worker, directory, timeout,
             admit=lambda room, raw: classify(room, raw) == ("message", None) or leader_intake(room, raw),
-            poll_control=(lambda _, steer: direct_controls(source, media_steer(steer, client, source["room_id"], directory))) if direct else None,
+            poll_control=(lambda _, steer: direct_batch.poll(client, source, own, media_steer(steer, client, source["room_id"], directory), accepted)) if direct else None,
             **({"prompt_origin": origin} if origin else {}))
 
     def run_task(tasks, entry, notifications):
@@ -1700,11 +1712,13 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                     snapshot, failures = receiver.poll(1000)
                 except (ValueError, OSError, RuntimeError) as error:
                     sources = ()
+                    direct_batch = DirectBatch((), {}, ())
                     trace_event("matrix.failed", error=str(error)[:1024])
                 else:
                     for room, error in failures.items():
                         trace_event("matrix.backfill.failed", room_id=room, error=str(error)[:1024])
                     sources = pending_sources(snapshot)
+                    direct_batch = DirectBatch(sources, rooms, agents)
                     ready_after_scan()
                 notifications = [source for source in sources if source["intent"] == "task_notification" and not source["native_committed"]]
                 for entry in tasks["tasks"]:
@@ -1724,7 +1738,7 @@ def run_managed_worker(client, worker, runtime_path, workspace, timeout, own, st
                         continue
                     start_room(room, run_task, tasks, entry, notifications)
                 start_managed_messages(sources, running, matrix,
-                    lambda source: start_room(source["room_id"], run_message, source), stop)
+                    lambda source: start_room(source["room_id"], run_message, source, direct_batch), stop)
                 stop.wait(0.05)
             except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
                 trace_event("matrix.failed", error=str(error)[:1024])

@@ -16,6 +16,33 @@ from task_recovery import RecoveryConflict, RecoveryUnavailable
 
 
 class ManagedMatrixTest(unittest.TestCase):
+    def test_discovered_dm_controls_survive_next_poll_and_recheck_membership(self):
+        client = Mock()
+        active = dict(room_id="!dm", sender="@admin", event_id="$run")
+        rooms = {"!dm": "personal"}
+        event = dict(active, event_id="$extra", intent="control", native_committed=False,
+                     execution_control=dict(agent_id="@bot", run_id="$run", action="steer"))
+        batch = bridge.DirectBatch([event], rooms, set())
+        rooms.clear()  # Next sync has only configured rooms until pending inputs resolve.
+        accepted = set()
+        steer = Mock(side_effect=[None, True])
+        client.request.return_value = {"joined": {"@bot": {}, "@admin": {}, "@other": {}}}
+        self.assertFalse(batch.poll(client, active, "@bot", steer, accepted))
+        steer.assert_not_called()
+        client.request.return_value["joined"].pop("@other")
+        for _ in range(3):
+            self.assertFalse(batch.poll(client, active, "@bot", steer, accepted))
+        self.assertEqual(steer.call_count, 2)
+        self.assertEqual(accepted, {"$extra"})
+        stop = dict(event, event_id="$stop", execution_control=dict(event["execution_control"], action="stop"))
+        batch = bridge.DirectBatch([stop], {"!dm": "personal"}, set())
+        with patch.object(bridge, "execution_status") as status:
+            for invalid in (dict(active, event_id="$old"), dict(active, sender="@other"), dict(active, room_id="!other")):
+                self.assertFalse(batch.poll(client, invalid, "@bot", steer, accepted))
+            status.assert_not_called()
+            self.assertTrue(batch.poll(client, active, "@bot", steer, accepted))
+            status.assert_called_once_with(client, active, "stopping")
+
     def test_saved_inspection_is_quiet_or_delivered_without_wake_reference(self):
         source = {"room_id":"!room:test", "event_id":"$wake", "coordination_session":"coordination-persist:1",
                   "_task_protocol_meta":{"teamharness_coordination":{"kind":"task_persist"}}}
