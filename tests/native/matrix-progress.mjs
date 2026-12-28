@@ -29,6 +29,73 @@ test('native delegation exposes the display label on its progress row', async ()
   await ctx.registry.delete(SessionStore)
 })
 
+test('activation receipts do not finish children and only the matching run can settle a row', async t => {
+  const ctx = await sessionContext()
+  await ctx.plugin(SessionStore).await()
+  t.after(() => ctx.registry.delete(SessionStore))
+  const sent = []
+  const transport = installMatrixInteractions(ctx, {url:'http://matrix.test', token:'test', room:'!task', sender:'@owner',
+    request: async (_url, options) => {
+      if (options.method === 'GET') return Response.json({errcode:'M_NOT_FOUND'}, {status:404})
+      sent.push(JSON.parse(options.body))
+      return Response.json({event_id:'$' + sent.length})
+    }})
+  const { session } = await openSession(ctx, 'parent', '/tmp')
+  transport.bindProgress(session, 'parent-run')
+  const delegate = (name, tool, number) => {
+    session.append('tool/call', {turn:1, step:1, callId:name, name:tool,
+      arguments:JSON.stringify({description:'扫描目录', prompt:'检查文件'})})
+    const info = {parentSessionId:session.id, id:'child-session-' + number, runId:'run-' + number, local:true, provider:'spawn'}
+    if (tool === 'fork') ctx.emit('subagent/start', info)
+    session.append('subagent/catalog', {version:3, childId:info.id, childCreatedAt:Date.now(), mode:'spawn', label:'扫描目录', name})
+    if (tool === 'subagent') ctx.emit('subagent/start', info)
+    return info
+  }
+  const result = name => session.append('tool/result', {turn:1, step:1, meta:{kind:'activation', name},
+    message:{role:'user', source:{kind:'tool', callId:name}, content:[{type:'tool-result', toolCallId:name,
+      isError:false, content:[{type:'text', text:'started subagent ' + name}]}]}}, {surfaceOp:'append'})
+  const end = (info, stopReason) => ctx.emit('subagent/end', {...info, stopReason, lastAssistantMessage:['private output']})
+  const child = row => row['m.new_content']['org.agentteams.run'].blocks[0].subagents[0]
+  const first = delegate('scout', 'subagent', 1)
+  const second = delegate('reader', 'fork', 2)
+  result('reader')
+  result('scout')
+  await transport.flush()
+  assert.deepEqual(sent.slice(2).map(row => child(row).status), ['running','running'])
+  end({...first, parentSessionId:'other'}, 'completed')
+  end({...first, runId:'old'}, 'completed')
+  end({...first, id:'unrelated'}, 'completed')
+  end(second, 'error')
+  end(first, 'completed')
+  end(first, 'error')
+  await transport.flush()
+  assert.deepEqual(sent.slice(4).map(row => [row['m.relates_to'].event_id, child(row).name, child(row).status]),
+    [['$2','reader','failed'], ['$1','scout','completed']])
+  const fast = delegate('fast', 'subagent', 3)
+  end(fast, 'aborted')
+  result('fast')
+  await transport.flush()
+  assert.equal(child(sent.at(-1)).status, 'stopped')
+  // No catalog mapping means only activation is known. Never guess by task text.
+  session.append('tool/call', {turn:1, step:1, callId:'unknown', name:'subagent',
+    arguments:JSON.stringify({description:'扫描目录', prompt:'检查文件'})})
+  result('unknown')
+  await transport.flush()
+  assert.equal(child(sent.at(-1)).status, 'created')
+  // The parent can yield while the child is still running. Edit the existing row only.
+  const late = delegate('late', 'fork', 4)
+  result('late')
+  session.append('turn/end', {turn:1, reason:{kind:'completed'}})
+  await transport.flush()
+  const before = sent.length
+  end(late, 'completed')
+  await transport.flush()
+  assert.equal(sent.length, before + 1)
+  assert.equal(sent.at(-1)['m.relates_to'].event_id, '$' + (before - 2))
+  assert.equal(child(sent.at(-1)).status, 'completed')
+  assert.ok(!JSON.stringify(sent).includes('private output'))
+})
+
 test('native session tool events publish exact IDs, arguments, results and edits without entering model input', async () => {
   const ctx = await sessionContext()
   await ctx.plugin(SessionStore).await()

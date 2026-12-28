@@ -36,6 +36,7 @@ export class MatrixProgress {
     this.closed = false
     this.calls = new Map()
     this.childCount = 0
+    this.children = new Map()
     this.supplementId = undefined
     this.supplements = new Set()
     this.thinkingQueue = Promise.resolve()
@@ -75,7 +76,7 @@ export class MatrixProgress {
   observe(session, event) {
     if (session !== this.session) return
     const segment = this.supplementId
-    if (!['assistant/chunk', 'assistant/message', 'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'turn/end'].includes(event.type)) return
+    if (!['assistant/chunk', 'assistant/message', 'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'subagent/catalog', 'turn/end'].includes(event.type)) return
     if (event.type === 'assistant/chunk' && event.data.chunk?.type !== 'reasoning-delta') return
     const changes = new Map()
     if (this.changes && event.type === 'tool/call') {
@@ -93,6 +94,16 @@ export class MatrixProgress {
         if (result.type === 'tool-result') changes.set(result.toolCallId, this.changes.finish(result.toolCallId, !result.isError))
       }
     }
+    this.enqueue(event, segment, changes)
+  }
+
+  observeChild(type, { parentSessionId, id, runId, stopReason }) {
+    if (!parentSessionId || parentSessionId !== this.session.id || !id || !runId) return
+    // Keep child output out of the parent Matrix room.
+    this.enqueue({ type, data: { id, runId, stopReason } })
+  }
+
+  enqueue(event, segment, changes) {
     const lane = event.type.startsWith('assistant/') ? 'thinkingQueue' : 'toolQueue'
     const pending = event.type === 'turn/end' ? this.queue : this[lane]
     this[lane] = pending.then(() => this.publish(event, segment, changes)).catch(error => {
@@ -157,6 +168,28 @@ export class MatrixProgress {
   }
 
   async publish({ type, data }, segment, changes) {
+    if (type === 'subagent/catalog' || type === 'subagent/start') {
+      // Catalog and start may arrive in either order. The name is unique within the parent.
+      const id = type === 'subagent/catalog' ? data.childId : data.id
+      if (!id) return
+      const child = this.children.get(id) ?? {}
+      if (type === 'subagent/catalog') child.name = data.name
+      else child.runId ??= data.runId
+      this.children.set(id, child)
+      return
+    }
+    if (type === 'subagent/end') {
+      const child = this.children.get(data.id)
+      if (!child || child.runId !== data.runId || child.status) return
+      child.status = data.stopReason === 'completed' ? 'completed' : data.stopReason === 'aborted' ? 'stopped' : 'failed'
+      // A fast child can settle before the parent receives the activation receipt.
+      const call = child.call
+      if (call?.eventId) {
+        call.block.subagents = call.block.subagents.map(row => ({ ...row, status: child.status }))
+        await this.send(call.block, call.eventId, call.segment)
+      }
+      return
+    }
     if (type === 'compaction/start' || type === 'compaction/end') {
       const id = 'context:' + data.compactionId
       const call = this.calls.get(id)
@@ -222,7 +255,14 @@ export class MatrixProgress {
         const paths = changes?.get(result.toolCallId)
         if (paths?.length) Object.assign(call.block, await fileActivity(paths, this.session?.meta?.cwd))
         if (call.block.subagents) {
-          call.block.subagents = call.block.subagents.map(child => ({ ...child, status: result.isError ? 'failed' : 'completed' }))
+          // DSH returns {kind: 'activation', name} when delegation starts, before settlement.
+          const name = !result.isError && data.meta?.kind === 'activation' && typeof data.meta.name === 'string' && data.meta.name
+          const child = name && [...this.children.values()].find(entry => entry.name === name)
+          if (child) child.call = call
+          const status = result.isError ? 'failed' : child?.status ?? (child?.runId ? 'running' : 'created')
+          call.block.subagents = call.block.subagents.map(row => ({
+            ...row, name: name ? this.safe(name).slice(0, 48) : row.name, status,
+          }))
         }
         await this.send(call.block, call.eventId, call.segment)
       }

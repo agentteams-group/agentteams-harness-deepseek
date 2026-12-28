@@ -170,6 +170,9 @@ export function installMatrixInteractions(ctx, options) {
     // call IDs must fail closed rather than approving another concurrent call.
     return asked.length === 1 ? transport.approval(req, asked[0].data.id) : next()
   })
+  for (const type of ['subagent/start', 'subagent/end']) {
+    ctx.on(type, info => transport.progress?.observeChild(type, info))
+  }
   ctx.on('session/event', (_session, event) => {
     transport.progress?.observe(_session, event)
     if (event.type === 'approval/decided') {
