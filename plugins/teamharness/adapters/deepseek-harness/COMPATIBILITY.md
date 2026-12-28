@@ -52,3 +52,16 @@ The bridge processes Matrix events sequentially within one Worker, and the live 
 ## Design answer
 
 The managed runtime is viable without patching DSH or running it inside QwenPaw. The Controller remains responsible for Worker state and `runtime.yaml`; the runtime image owns the DSH process and Matrix loop. The adapter builds a role-specific Skill root from `plugin.yaml`, because exposing the whole TeamHarness Skills tree would leak Leader-only Skills to Workers.
+
+## Standalone file delivery
+
+Test both `standalone` and `worker` in a Matrix conversation. Send the initial
+requirement and the supplement as separate messages. Verify the scoped native
+tool list, then write a unique relative path under `shared/`, run FileSync
+push and stat, and read the bytes back from shared storage. A private workspace
+backup or a room attachment cannot prove that the shared object exists.
+
+Run an assigned Task in a separate scope. FileSync must remain unavailable in
+that scope and the Task submission receipt must account for the output files.
+Independently verify that an explicit room attachment reaches its original
+room exactly once.

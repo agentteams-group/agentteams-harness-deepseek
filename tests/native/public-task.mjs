@@ -39,6 +39,43 @@ test('verified execution keeps its authenticated actor without binding another H
   assert.deepEqual(state.context.sources, [])
 })
 
+test('standalone Worker file sharing stays separate from Task submission', async () => {
+  const ctx = await sessionContext()
+  await ctx.plugin(SystemPrompt).await()
+  await installTools(ctx)
+  const filesync = 'mcp__teamharness__filesync'
+  ctx.get('tools').register({ name: filesync, description: 'Shared files', parameters: {},
+    output: { schema: { type: 'array', items: { type: 'object' } }, render: (_args, value) => value },
+    async execute() { return [] } })
+  try {
+    for (const [role, event, visible] of [
+      ['standalone', undefined, true],
+      ['worker', undefined, true],
+      ['worker', { kind: 'task_assigned', task_id: 'own' }, false],
+      ['standalone', { kind: 'task_assigned', task_id: 'own' }, false],
+    ]) {
+      const agent = {}
+      const scoped = createScope(ctx, agent)
+      try {
+        const state = await preparePublicTask({ role, meta: { event_id: '$input',
+          room_id: '!room:test', teamharness_coordination: event } }, async request => {
+          if (request.operation === 'schema') return nativeCall(request)
+          if (request.operation === 'sources') return []
+          if (request.operation === 'prepare_event') return { execution: 'own' }
+          if (request.operation === 'room_context') return {}
+          assert.fail(request.operation)
+        })
+        await installPublicTask(scoped.ctx, state)
+        const names = scoped.ctx.get('tools').getAll(agent).map(tool => tool.name)
+        assert.equal(names.includes(filesync), visible)
+      } finally { await scoped.dispose() }
+    }
+  } finally {
+    await ctx.registry.delete(ToolRuntime)
+    await ctx.registry.delete(SystemPrompt)
+  }
+})
+
 test('verified planning requires an overview before any Task mutation', async () => {
   const ctx = await sessionContext()
   await ctx.plugin(SystemPrompt).await()

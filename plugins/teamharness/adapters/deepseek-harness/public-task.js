@@ -10,7 +10,8 @@ import { checkpointInput } from './session-receipt.js'
 import { traceCarrier } from './native-trace.js'
 
 const TASK = 'mcp__teamharness__task'
-const NON_CANONICAL = new Set(['task', 'mcp__teamharness__taskflow', 'mcp__teamharness__projectflow', 'mcp__teamharness__filesync'])
+const FILESYNC = 'mcp__teamharness__filesync'
+const NON_CANONICAL = new Set(['task', 'mcp__teamharness__taskflow', 'mcp__teamharness__projectflow'])
 
 export function nativeCall(payload, signal) {
   return new Promise((resolve, reject) => {
@@ -68,7 +69,10 @@ export async function preparePublicTask(frame, call = nativeCall) {
   if (!event && process.env.AGENTTEAMS_CONTROLLER_URL) {
     Object.assign(context, await call({ operation: 'room_context', room: frame.meta.room_id }))
   }
-  const state = { context, phase, pending: [], call }
+  // Standalone Matrix requests publish shared files directly. Assigned
+  // work must continue to publish through its validated Task receipt.
+  const standaloneWorker = !event && ['worker', 'standalone'].includes(frame.role) && frame.meta.event_id?.startsWith('$')
+  const state = { context, phase, pending: [], call, standaloneWorker }
   if (['manager', 'leader', 'team_leader'].includes(frame.role)) {
     context.roster = await call({ operation: 'roster', role: frame.role, ...(frame.role !== 'manager' ? { team: frame.team } : {}) })
   }
@@ -205,7 +209,8 @@ export async function installPublicTask(agentCtx, state) {
   const tools = agentCtx.get('tools')
   const schema = await state.call({ operation: 'schema', role: state.context.role })
   const restrict = Boolean(state.context.planning || state.context.review || state.context.completion)
-  const denied = tools.getAll().map(tool => tool.name).filter(name => name !== TASK && (restrict || NON_CANONICAL.has(name)))
+  const denied = tools.getAll().map(tool => tool.name).filter(name =>
+    name !== TASK && (restrict || NON_CANONICAL.has(name) || (name === FILESYNC && !state.standaloneWorker)))
   if (denied.length) tools.restrict({ deny: denied })
   const skill = readFileSync(join(process.env.AGENTTEAMS_PLUGIN_DIR, 'skills/team/task-management/SKILL.md'), 'utf8')
   const receipts = new Map()
