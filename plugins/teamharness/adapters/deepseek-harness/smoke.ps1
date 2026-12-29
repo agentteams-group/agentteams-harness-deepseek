@@ -89,7 +89,7 @@ try {
         [IO.File]::WriteAllText($StandaloneRuntimeConfig, $StandaloneRuntime)
         $StandalonePreparation = (& node (Join-Path $InstalledPackageDir 'prepare-skills.js') --plugin-dir $TeamHarnessDir --runtime-config $StandaloneRuntimeConfig --output $StandaloneSkillRoot | Out-String)
         if ($LASTEXITCODE -ne 0) { throw 'TeamHarness standalone role skill preparation failed' }
-        if (-not $StandalonePreparation.Contains('"role":"worker"') -or -not (Test-Path -LiteralPath (Join-Path $StandaloneSkillRoot 'task-execution') -PathType Container)) {
+        if (-not $StandalonePreparation.Contains('"role":"worker"') -or -not (Test-Path -LiteralPath (Join-Path $StandaloneSkillRoot 'task-management') -PathType Container)) {
             throw "Standalone runtime did not receive worker skills: $StandalonePreparation"
         }
 

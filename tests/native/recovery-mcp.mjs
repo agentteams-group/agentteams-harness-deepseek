@@ -1,6 +1,8 @@
 // Actual DSH subprocess scrubber and MCP transport; Task HTTP server is a fixture.
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createServer } from 'node:http'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -13,11 +15,14 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 
 test('native Task MCP retains supervisor ownership and credential-file scope after env scrubbing', { timeout: 20000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-recovery-mcp-'))
-  const plugin = '/opt/agentteams/plugins/teamharness'
+  const core = process.env.AGENTTEAMS_CORE_SOURCE
+  const plugin = core ? join(core, 'plugins/teamharness') : '/opt/agentteams/plugins/teamharness'
+  const adapter = core ? new URL('../../plugins/teamharness/adapters/deepseek-harness/', import.meta.url).pathname
+    : join(plugin, 'adapters/deepseek-harness')
   const runtime = join(root, 'runtime.yaml')
   const token = join(root, 'token')
   await writeFile(token, 'native-fixture-token', { mode: 0o600 })
-  await writeFile(runtime, await readFile(join(plugin, 'adapters/deepseek-harness/fixtures/runtime.yaml')))
+  await writeFile(runtime, await readFile(join(adapter, 'fixtures/runtime.yaml')))
   const execution = { instance_id: 'actual-native-start', process_id: 'supervisor-start', generation: 2,
     checkpoint: { version: 3, completed_steps: ['one'] } }
   const calls = []
@@ -54,11 +59,11 @@ test('native Task MCP retains supervisor ownership and credential-file scope aft
   Object.assign(process.env, { AGENTTEAMS_PROCESS_ID: execution.process_id, AGENTTEAMS_AUTH_TOKEN_FILE: token,
     AGENTTEAMS_CONTROLLER_URL: `http://127.0.0.1:${server.address().port}`, AGENTTEAMS_AGENT_ROLE: 'worker',
     AGENTTEAMS_PLUGIN_DIR: plugin, TEAMHARNESS_WORKSPACE: root, TEAMHARNESS_RUNTIME_CONFIG: runtime,
-    PYTHONPATH: '/opt/agentteams/scripts/lib' })
+    PYTHONPATH: core ? join(core, 'shared/lib') : '/opt/agentteams/scripts/lib' })
   // Use the real adapter's explicit env and the SDK's real scrubber, exactly
   // as its stdio factory does. Credential-shaped file paths are scrubbed too.
   assert.equal(scrubbedParentEnv().AGENTTEAMS_AUTH_TOKEN_FILE, undefined)
-  const config = await readFile(join(plugin, 'adapters/deepseek-harness/cordis.patch.yml'), 'utf8')
+  const config = await readFile(join(adapter, 'cordis.patch.yml'), 'utf8')
   const envYaml = config.split('        env:\n')[1].split('        failOnStartupError:')[0]
   const env = parse(envYaml, { customTags: [{ tag: 'tag:yaml.org,2002:js',
     resolve: expression => Function('process', `return (${expression})`)(process) }] })
@@ -68,14 +73,20 @@ test('native Task MCP retains supervisor ownership and credential-file scope aft
   try {
     await client.connect(transport)
     const { tools } = await client.listTools()
-    assert.ok(tools.some(tool => tool.name === 'taskflow'), 'The SDK must discover the Task tool')
+    const task = tools.find(tool => tool.name === 'task')
+    assert.ok(task, 'The SDK must discover the Task tool')
+    assert.ok(!tools.some(tool => ['taskflow', 'projectflow'].includes(tool.name)))
     for (const tool of tools) assertSupportedJsonSchema(tool.inputSchema)
-    const result = await client.callTool({ name: 'taskflow', arguments: { action: 'checkpoint_task',
-      payload: { task_id: 'stable', checkpoint: { version: 4, completed_steps: ['one'], remaining_steps: ['two'] } } } }, undefined, { timeout: 10000 })
-    const body = JSON.parse(result.content.find(item => item.type === 'text').text)
-    assert.equal(body.ok, true, JSON.stringify(body))
-    assert.equal(body.synced, true)
-    assert.equal(body.execution.checkpoint.version, 4)
+    const actions = task.inputSchema.properties.action.enum
+    for (const action of ['begin', 'submit']) assert.ok(actions.includes(action))
+    assert.ok(!actions.includes('checkpoint_task'))
+    // The supervisor persists checkpoints outside the model's tool list.
+    const { stdout } = await promisify(execFile)(python, ['-c', [
+      'import json',
+      'from task_recovery import Recovery',
+      'print(json.dumps(Recovery().checkpoint("stable", "dsh-smoke-team", {"version":4,"completed_steps":["one"],"remaining_steps":["two"]})))',
+    ].join('\n')], { cwd: plugin, env: { ...scrubbedParentEnv(), ...env }, timeout: 10000 })
+    assert.equal(JSON.parse(stdout).execution.checkpoint.version, 4)
     assert.deepEqual(calls, ['GET', 'POST'])
   } finally {
     await client.close()

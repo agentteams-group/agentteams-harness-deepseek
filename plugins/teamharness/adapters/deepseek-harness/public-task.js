@@ -207,12 +207,12 @@ export function bindNativeTaskHistory(state, session) {
 export async function installPublicTask(agentCtx, state) {
   if (!state || state.inactive) return
   const tools = agentCtx.get('tools')
-  const schema = await state.call({ operation: 'schema', role: state.context.role })
+  const schema = await state.call({ operation: 'schema', role: state.context.role, includeInstructions: true })
   const restrict = Boolean(state.context.planning || state.context.review || state.context.completion)
   const denied = tools.getAll().map(tool => tool.name).filter(name =>
     name !== TASK && (restrict || NON_CANONICAL.has(name) || (name === FILESYNC && !state.standaloneWorker)))
   if (denied.length) tools.restrict({ deny: denied })
-  const skill = readFileSync(join(process.env.AGENTTEAMS_PLUGIN_DIR, 'skills/team/task-management/SKILL.md'), 'utf8')
+  const skill = schema.workerInstructions || readFileSync(join(process.env.AGENTTEAMS_PLUGIN_DIR, 'skills/team/task-management/SKILL.md'), 'utf8')
   const receipts = new Map()
   const modelContext = state.context.context
     ? await state.call({ operation: 'model_context', context: state.context.context }) : undefined
