@@ -43,6 +43,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
   const fileWrite = tools?.get('write', agent)
   const nativeReadTools = new Map(['read', 'read_image'].map(name => [name, tools?.get(name, agent)]))
   const nativeSandboxTools = new Map(['bash', 'write', 'edit'].map(name => [name, tools?.get(name, agent)]))
+  const nativeSubagentTools = new Map(['send_message'].map(name => [name, tools?.get(name, agent)]))
   const sandboxPolicy = ctx.get?.('sandboxPolicy')
   const terminalMcpFailure = (execution, result) => result?.isError === true
     && ['MCP_TOOL_ERROR', 'MCP_TOOL_RESULT_ERROR', 'MCP_SESSION_EXPIRED', 'MCP_HTTP_ERROR'].includes(result.error?.info?.code) && isManagedMcp(execution)
@@ -57,6 +58,15 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     && ['write', 'edit'].includes(execution.name) && nativeSandboxTools.get(execution.name)
     && tools.get(execution.name, agent) === nativeSandboxTools.get(execution.name)
     && result.error?.info?.name === 'FsError'
+  // DSH's native subagent-tree messenger reports an unusable target as a typed
+  // SubagentError. That call is a completed local operation: settle it so the
+  // turn can continue instead of fencing every later inference. Other subagent
+  // failures (for example a draining tree) still fence.
+  const terminalSubagentFailure = (execution, result) => result?.isError === true
+    && nativeSubagentTools.get(execution.name)
+    && tools.get(execution.name, agent) === nativeSubagentTools.get(execution.name)
+    && result.error?.info?.name === 'SubagentError'
+    && result.error?.info?.code === 'NOT_RESUMABLE'
   // The SDK schema is part of the installed tool definition. A rejected
   // argument never reaches the tool body or opens an operation to reconcile.
   const rejectedArguments = execution => {
@@ -125,7 +135,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
       const rejection = rejectedArguments(execution)
       if (rejection) return rejection
       return Promise.resolve().then(next).then(result => {
-        if (!result || (result.isError && !terminalMcpFailure(execution, result) && !terminalFileFailure(execution, result) && !terminalReadFailure(execution, result)) || execution.signal?.aborted) uncertain = true
+        if (!result || (result.isError && !terminalMcpFailure(execution, result) && !terminalFileFailure(execution, result) && !terminalReadFailure(execution, result) && !terminalSubagentFailure(execution, result)) || execution.signal?.aborted) uncertain = true
         return result
       }, error => { uncertain = true; throw error })
     }
@@ -168,7 +178,8 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
         const mcpFailure = terminalMcpFailure(execution, result)
         const fileFailure = terminalFileFailure(execution, result)
         const readFailure = terminalReadFailure(execution, result)
-        if (uncertain || !result || (result.isError && !readFailure && !refused && !mcpFailure && !fileFailure)
+        const subagentFailure = terminalSubagentFailure(execution, result)
+        if (uncertain || !result || (result.isError && !readFailure && !refused && !mcpFailure && !fileFailure && !subagentFailure)
             || execution.signal?.aborted || !Array.isArray(result.content)) {
           // Keep the native failure available in durable session history. The
           // outstanding operation still fences the next inference/tool request.
@@ -176,7 +187,7 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
           throw new Error('Native tool result is unconfirmed')
         }
         const receipt = { id: call.id, content: result.content, isError: result.isError === true }
-        if (mcpFailure || fileFailure || readFailure) receipt.status = 'error'
+        if (mcpFailure || fileFailure || readFailure || subagentFailure) receipt.status = 'error'
         if (refused) Object.assign(receipt, { status: 'error', effect: 'none', error_code: code })
         try {
           await rpc(message ? 'matrix.message.finish_tools' : 'finish_tools', { identity, operation_id, results: [receipt] })

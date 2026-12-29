@@ -329,3 +329,45 @@ test('async recovery never starts a tool before admission or continues after a l
   assert.deepEqual(steps, ['matrix.message.begin_tools','effect','matrix.message.finish_tools'])
   await assert.rejects(handlers['agent/request']({}, async () => assert.fail('must not infer')), /lost receipt/)
 })
+
+test('a native send_message SubagentError NOT_RESUMABLE settles so the turn can continue', async () => {
+  const handlers = {}, actions = []
+  const sendMessage = { name: 'send_message' }
+  const ctx = {
+    on: (name, handler) => { handlers[name] = handler },
+    get: key => key === 'tools' ? { get: (name) => name === 'send_message' ? sendMessage : undefined } : undefined,
+  }
+  const agent = {}
+  installExecutionGuard(ctx, agent, { event_key: 'source' }, async () => {}, (action) => {
+    actions.push(action)
+    if (action === 'matrix.message.begin_tools') return 'operation'
+    if (action === 'matrix.message.owned') return { recovery: 'verify', execution: { checkpoint: { operation: { id: 'operation', state: 'started' } } } }
+    if (action !== 'matrix.message.finish_tools') throw Error('not admitted')
+    return {}
+  })
+  const result = { isError: true, error: { info: { name: 'SubagentError', code: 'NOT_RESUMABLE' } }, content: [{ type: 'text', text: 'target is not resumable' }] }
+  const returned = await handlers['tools/execute']({ agent, name: 'send_message', callId: 'call-1', arguments: {} }, async () => result)
+  assert.equal(returned, result)
+  assert.equal(actions.filter(action => action === 'matrix.message.finish_tools').length, 1)
+})
+
+test('a draining native send_message failure still fences the operation', async () => {
+  const handlers = {}, actions = []
+  const sendMessage = { name: 'send_message' }
+  const ctx = {
+    on: (name, handler) => { handlers[name] = handler },
+    get: key => key === 'tools' ? { get: (name) => name === 'send_message' ? sendMessage : undefined } : undefined,
+  }
+  const agent = {}
+  installExecutionGuard(ctx, agent, { event_key: 'source' }, async () => {}, (action) => {
+    actions.push(action)
+    if (action === 'matrix.message.begin_tools') return 'operation'
+    if (action === 'matrix.message.owned') return { recovery: 'verify', execution: { checkpoint: { operation: { id: 'operation', state: 'started' } } } }
+    if (action !== 'matrix.message.finish_tools') throw Error('not admitted')
+    return {}
+  })
+  const result = { isError: true, error: { info: { name: 'SubagentError', code: 'SUBAGENT_DRAINING' } }, content: [{ type: 'text', text: 'tree is draining' }] }
+  const returned = await handlers['tools/execute']({ agent, name: 'send_message', callId: 'call-1', arguments: {} }, async () => result)
+  assert.equal(returned, result)
+  assert.equal(actions.filter(action => action === 'matrix.message.finish_tools').length, 0)
+})

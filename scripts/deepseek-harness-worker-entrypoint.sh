@@ -158,6 +158,36 @@ else
     mc mirror "${REMOTE_WORKER}/.dsh/sessions/" "${DSH_HOME}/sessions/" --overwrite >/dev/null 2>&1 || true
 fi
 
+# T-54 FileSync equivalent: worker workspace -> S3 (local authoritative) and
+# governance files (SOUL/AGENTS/HEARTBEAT) S3 -> workspace when missing.
+# Best-effort; the MCP filesync tool stays the on-demand path for shared/.
+if [ "${AGENTTEAMS_DSH_FILESYNC:-true}" != "false" ] && [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
+    # Restore on a fresh volume only: an existing workspace stays
+    # local-authoritative, so a recreated worker gets its files back without
+    # overwriting anything that survived the restart.
+    if [ -z "$(find "${TEAMHARNESS_WORKSPACE}" -type f -print -quit 2>/dev/null)" ]; then
+        mc mirror --overwrite --quiet "${REMOTE_WORKER}/workspace/" "${TEAMHARNESS_WORKSPACE}/" >/dev/null 2>&1 || true
+    fi
+    (
+        while true; do
+            mc mirror --overwrite --quiet "${TEAMHARNESS_WORKSPACE}/" "${REMOTE_WORKER}/workspace/" >/dev/null 2>&1 || true
+            for governance_file in SOUL.md AGENTS.md HEARTBEAT.md; do
+                if [ ! -f "${TEAMHARNESS_WORKSPACE}/${governance_file}" ]; then
+                    mc cp --quiet "${REMOTE_WORKER}/${governance_file}" "${TEAMHARNESS_WORKSPACE}/${governance_file}" >/dev/null 2>&1 || true
+                fi
+            done
+            # Fail-open governance audit marker: writes/prints only on a state
+            # change (see shared/lib/governance_status.py); stderr stays visible.
+            python3 /opt/agentteams/scripts/lib/governance_status.py \
+                --workspace "${TEAMHARNESS_WORKSPACE}" \
+                --status-file "${WORKER_HOME}/runtime/governance-status.json" \
+                --remote "${REMOTE_WORKER}" \
+                --runtime deepseek-harness --worker "${WORKER_NAME}" >/dev/null || true
+            sleep "${AGENTTEAMS_DSH_FILESYNC_INTERVAL_SEC:-5}"
+        done
+    ) &
+fi
+
 agentteams-dsh --dump-config >/dev/null
 log "DeepSeek Harness profile ready; starting Matrix channel loop"
 export PYTHONPATH="/opt/agentteams/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}"
