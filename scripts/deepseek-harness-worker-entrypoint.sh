@@ -142,6 +142,16 @@ PY
 # copy on every startup.
 mkdir -p /tmp/adapter-pack
 cp -f /opt/agentteams/adapter-pack/*.tgz /tmp/adapter-pack/ 2>/dev/null || true
+# Apply the controller-projected profile patch (design doc 10 §5.3): the
+# controller writes agents/<name>/runtime/dsh/profile-patch.yml into the
+# shared runtime state before a worker container is created/updated, and
+# every (re)start re-hydrates it onto the headless cordis profile. This was
+# lost when the upstream import superseded the branch (commit 094d6ee in
+# harness-deepseek) — without it the durable reme-memory endpoint/token
+# wiring never reaches the running profile.
+if [ -s "${RUNTIME_DIR}/dsh/profile-patch.yml" ]; then
+    cp "${RUNTIME_DIR}/dsh/profile-patch.yml" "${DSH_HOME}/profiles/headless/cordis.patch.yml"
+fi
 mkdir -p "${DSH_HOME}/sessions" "${TEAMHARNESS_WORKSPACE}"
 if ! PYTHONPATH=/opt/agentteams/scripts/lib python3 -c 'from task_recovery import enabled; raise SystemExit(not enabled())' && jq -e 'any((.rooms // {})[]; .ready == true)' "${RUNTIME_DIR}/matrix-bridge-state.json" >/dev/null 2>&1; then
     log "Restoring required DeepSeek Harness sessions"
