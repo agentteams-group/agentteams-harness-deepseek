@@ -25,7 +25,7 @@ async function waitUntilReady(ctx, workspace) {
     state = await observedState(ctx, workspace)
     if (
       state.prompt.includes('member.runtimeName: dsh-worker-a') &&
-      state.skillNames.includes('teamharness-task-execution') &&
+      state.skillNames.includes('teamharness-task-management') &&
       state.toolNames.includes('mcp__teamharness__health') &&
       state.toolNames.includes('mcp__teamharness__filesync')
     ) return state
@@ -71,14 +71,16 @@ export async function apply(ctx, config) {
       promptHasWorkerRole: prompt.includes('# Worker Role'),
       promptHasRuntimeIdentity: prompt.includes('member.runtimeName: dsh-worker-a'),
       promptHasRuntimeRole: prompt.includes(`member.role: ${expectedRuntimeRole}`),
-      skillDiscovered: skillNames.includes('teamharness-task-execution'),
+      skillDiscovered: skillNames.includes('teamharness-task-management'),
       leaderSkillsHidden: !skillNames.some(name => [
         'teamharness-roomflow',
         'teamharness-team-coordination',
         'teamharness-project-management',
         'teamharness-task-delegation',
+        'teamharness-task-execution',
       ].includes(name)),
       unregisteredSkillHidden: !skillNames.includes('teamharness-organization'),
+      taskToolRegistered: toolNames.includes('mcp__teamharness__task') && !toolNames.includes('mcp__teamharness__taskflow'),
       healthToolRegistered: toolNames.includes('mcp__teamharness__health'),
       filesyncToolRegistered: toolNames.includes('mcp__teamharness__filesync'),
       messageToolVisibilityMatchesRole: toolNames.includes('mcp__teamharness__message') === expectMessageTool,
