@@ -33,7 +33,13 @@ test('native Task MCP retains supervisor ownership and credential-file scope aft
       calls.push(request.method)
       let result
       if (request.method === 'GET') {
-        assert.equal(request.url, '/api/v1/tasks/recoverable')
+        // The standalone image pins Core before scoped checkpoint reads.
+        // Core builds use the same fixture with a task and team filter.
+        const url = new URL(request.url, 'http://localhost')
+        assert.equal(url.pathname, '/api/v1/tasks/recoverable')
+        if (url.search) {
+          assert.deepEqual([...url.searchParams].sort(), [['task_id', 'stable'], ['team', 'dsh-smoke-team']])
+        }
         result = { instance_id: execution.instance_id, tasks: [{ team_id: 'dsh-smoke-team', etag: '"fixture-v1"',
           task: { task_id: 'stable', status: 'in_progress', execution } }] }
       } else {
