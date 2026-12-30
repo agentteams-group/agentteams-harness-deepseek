@@ -212,7 +212,7 @@ export async function installPublicTask(agentCtx, state) {
   const denied = tools.getAll().map(tool => tool.name).filter(name =>
     name !== TASK && (restrict || NON_CANONICAL.has(name) || (name === FILESYNC && !state.standaloneWorker)))
   if (denied.length) tools.restrict({ deny: denied })
-  const skill = schema.workerInstructions || readFileSync(join(process.env.AGENTTEAMS_PLUGIN_DIR, 'skills/team/task-management/SKILL.md'), 'utf8')
+  const skill = schema.roleInstructions || schema.workerInstructions || readFileSync(join(process.env.AGENTTEAMS_PLUGIN_DIR, 'skills/team/task-management/SKILL.md'), 'utf8')
   const receipts = new Map()
   const modelContext = state.context.context
     ? await state.call({ operation: 'model_context', context: state.context.context }) : undefined
